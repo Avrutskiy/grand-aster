@@ -12,8 +12,9 @@ $env:CARGO_ENCODED_RUSTFLAGS = @('-Ctarget-feature=+avx2,+fma,+crt-static',
     "--remap-path-prefix=$HOME=/build/home", "--remap-path-prefix=$PWD=/build/grand-aster") -join [char]31
 Run cargo @('build','--release','--locked','-j6','--manifest-path','source/Cargo.toml')
 Run cmake @('-P','vst3/deps.cmake')
+$cmakeRoot = $PWD.Path.Replace('\', '/')
 Run cmake @('-G','Visual Studio 17 2022','-A','x64','-S','vst3','-B','build/vst',
-            "-DSDK=$PWD/build/sdk","-DEIGEN=$PWD/build/eigen")
+            "-DSDK=$cmakeRoot/build/sdk","-DEIGEN=$cmakeRoot/build/eigen")
 Run cmake @('--build','build/vst','--config','Release','--target','GrandAster','aster-check','validator','-j6')
 $bundle = "$PWD\build\vst\VST3\Release\GrandAster.vst3"
 Run "$PWD\build\vst\Release\aster-check.exe" @($bundle)
