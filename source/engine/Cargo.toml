@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/piano-core"]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+repository = "https://github.com/mgth/unsampled-piano"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }

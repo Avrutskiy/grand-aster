@@ -1,0 +1,560 @@
+#include "instrument.hpp"
+#include "mechanics.hpp"
+#include "transfer.hpp"
+#include "convolve.hpp"
+#include "priority.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <cstring>
+#include <stdexcept>
+namespace poly {
+using Clock = std::chrono::steady_clock;
+using Time = Clock::time_point;
+double ms(Time a, Time b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+using Generate = int (*)(void *, const Cmd *, size_t, size_t, float *);
+struct Config {
+    int p, off, len, heads;
+    double mass;
+    const double *k, *drive, *rest, *loss, *patterns, *weights, *mic, *impulses;
+    const float *fir1, *fir2;
+    const double *fir3;
+};
+constexpr int ring = 32, stages = 6;
+constexpr int shift = 32;
+struct Slot {
+    Cmd cmds[256];
+    int ncmd = 0, change = -1, reset = -1;
+    std::vector<float> raw;
+    Vec force, acc, lift;
+    std::vector<float> delta = std::vector<float>(NM);
+    double pickup[256]{}, corr[256]{}, cost[stages]{};
+    Time start, finished[stages];
+    std::atomic<bool> ready{false};
+    void init(Config c) {
+        raw.resize(c.p * B);
+        force.resize(c.p * B);
+        acc.resize(N * B);
+        lift.resize(2 * B * c.heads);
+    }
+};
+struct Controls {
+    Config c;
+    Music inverse;
+    Vec matrix, all;
+    double l[66]{}, old[66]{};
+    bool held[128]{}, pedal = false, headUp[3]{true, true, true};
+    double ramp[3][512][2]{}, base[3]{};
+    int key(int j) const { return c.heads == 1 ? 64 : (j == 0 ? 40 : j == 1 ? 64 : 76); }
+    double upper;
+    Controls(Config cfg) : c(cfg), inverse(c.heads, N), matrix(NM), all(NM) {
+        upper = .0015 + std::sqrt(c.mass * gravity / lifter_stiffness);
+        for (auto &x : base)
+            x = upper;
+        for (int j = 0; j < 66; ++j)
+            for (int a = 0; a < NM; ++a)
+                all[a] += c.loss[j * NM + a];
+    }
+    void refresh(Slot &dst, int pos, bool initial) {
+        double val[66];
+        for (int j = 0; j < 66; ++j) {
+            double u = pedal || held[j + 21] ? 1. : 0.;
+            l[j] = u + (l[j] - u) * std::exp(-(128 * .0075 / 343) / (u > l[j] ? .005 : .035));
+            val[j] = 70 * (1 - l[j]) * std::sqrt(1 - l[j]) - 70;
+        }
+        for (int j = 0; j < c.heads; ++j)
+            val[key(j) - 21] = -70;
+        if (!initial && std::equal(val, val + 66, old))
+            return;
+        std::copy_n(val, 66, old);
+        // Group common pedal coefficients exactly. Avoid streaming all 66 maps
+        // when keys share a loss value. Rebuild from rest to avoid drift.
+        double common = val[0];
+        int votes = 0;
+        for (double x : val) {
+            if (!votes)
+                common = x;
+            votes += x == common ? 1 : -1;
+        }
+        for (int i = 0; i < NM; ++i)
+            matrix[i] = c.rest[i] + common * all[i];
+        for (int j = 0; j < 66; ++j)
+            if (val[j] != common) {
+                auto z = c.loss + j * NM;
+                double a = val[j] - common;
+                for (int i = 0; i < NM; ++i)
+                    matrix[i] += a * z[i];
+            }
+        if (inverse.refresh(matrix.data()))
+            throw std::runtime_error("loss");
+        dst.delta.swap(inverse.delta);
+        dst.change = pos;
+    }
+    Cmd tail[256];
+    int ntail = 0;
+    void run(long b, Slot &dst) {
+        Cmd cmd[512];
+        int total = ntail;
+        std::copy_n(tail, ntail, cmd);
+        ntail = 0;
+        for (int j = 0; j < dst.ncmd; j++) {
+            Cmd a = dst.cmds[j];
+            a.frame += shift;
+            if (a.frame < B)
+                cmd[total++] = a;
+            else {
+                a.frame -= B;
+                tail[ntail++] = a;
+            }
+        }
+        int e = 0;
+        dst.change = -1;
+        for (int i = 0; i < B; ++i) {
+            long t = b * B + i - shift;
+            if (t < 0)
+                continue;
+            bool tick = !t || t * 343 / 46080 != (t - 1) * 343 / 46080;
+            bool after = t * 343 % 46080 > 180;
+            if (tick && after)
+                refresh(dst, i, !t);
+            while (e < total && cmd[e].frame == uint32_t(i)) {
+                auto event = cmd[e++];
+                int note = event.key % 128;
+                if (event.key == 123 || event.key == 120) {
+                    std::fill_n(held, 128, false);
+                    if (event.key == 120)
+                        pedal = false;
+                } else if (!note)
+                    pedal = event.value > 0.;
+                else
+                    held[note] = event.value > 0.;
+            }
+            // Match nearest native sample when a command coincides with a tick.
+            if (tick && !after)
+                refresh(dst, i, !t);
+            for (int j = 0; j < c.heads; ++j) {
+                bool up = pedal || held[key(j)];
+                if (up != headUp[j]) {
+                    double z = (upper + .0014) * (up ? 1. : -1.);
+                    base[j] += z;
+                    headUp[j] = up;
+                    for (int v = 0; v < 288; ++v) {
+                        double u = v / 288.;
+                        auto a = ramp[j][(t + v) % 512];
+                        a[0] += z * (u * u * u * (10. + u * (-15. + 6. * u)) - 1.);
+                        a[1] += z * 5000. * u * u * (1 - u) * (1 - u);
+                    }
+                }
+                auto a = ramp[j][t % 512];
+                dst.lift[2 * (i * c.heads + j)] = base[j] + a[0];
+                dst.lift[2 * (i * c.heads + j) + 1] = a[1];
+                a[0] = a[1] = 0.;
+            }
+        }
+    }
+};
+struct Pipeline {
+    Config c;
+    void *source;
+    Generate generate;
+    bool live;
+    Slot slots[ring];
+    Controls control;
+    Music mech;
+    Filter filter;
+    std::vector<float> window;
+    Vec packed, drives;
+    std::vector<int> active;
+    Vec overlap;
+    std::vector<float> drive32, mic32, force32, project32, acc32, radiate32;
+    // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
+    // all three phases repeat (5760 is divisible by 360). Impulse columns
+    // include the initial zero extension in a separate block-zero matrix.
+    // Summation rounding differs from the three sequential FIRs.
+    static constexpr int span = B + 64;
+    std::vector<float> folded;
+    void prepare_fold() {
+        std::vector<float> eye(384 * span), scratch(640 * span);
+        Vec out(B * span);
+        for (int j = 0; j < span; j++)
+            eye[(B - 32 + j) * span + j] = 1;
+        folded.reserve(46 * B * span);
+        for (int i = 0; i <= 45; i++) {
+            convert_block(i * B - shift, span, eye.data(), c.fir1, c.fir2, c.fir3, scratch.data(),
+                          out.data());
+            folded.insert(folded.end(), out.begin(), out.end());
+        }
+    }
+    std::thread workers[stages];
+    dispatch_semaphore_t work[stages], lossReady;
+    std::atomic<int> stop{0};
+    static constexpr int threads = 5;
+    long nextIn = 0, nextOut = 0;
+    Pipeline(Config cfg, void *src, Generate gen, bool realtime)
+        : c(cfg), source(src), generate(gen), live(realtime), control(c), mech(c.heads, N),
+          filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
+          overlap((B + c.off + c.len) * 2) {
+        drive32.assign(c.drive, c.drive + c.p * N);
+        mic32.assign(c.mic, c.mic + c.len * 2 * N);
+        force32.resize(c.p * B);
+        project32.resize(N * B);
+        acc32.resize(N * B);
+        radiate32.resize(B * c.len * 2);
+        prepare_fold();
+        for (auto &x : slots)
+            x.init(c);
+        for (auto &w : work)
+            w = dispatch_semaphore_create(0);
+        lossReady = dispatch_semaphore_create(0);
+        try {
+            for (auto w : work)
+                if (!w)
+                    throw std::bad_alloc();
+            if (!lossReady)
+                throw std::bad_alloc();
+            for (int j = 0; j < threads; ++j)
+                workers[j] = std::thread([this, j] { loop(j); });
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    }
+    ~Pipeline() { shutdown(); }
+    void shutdown() {
+        stop = 1;
+        for (auto &w : work)
+            if (w)
+                dispatch_semaphore_signal(w);
+        if (lossReady)
+            dispatch_semaphore_signal(lossReady);
+        for (auto &t : workers)
+            if (t.joinable())
+                t.join();
+        for (auto w : work)
+            if (w)
+                dispatch_release(w);
+        if (lossReady)
+            dispatch_release(lossReady);
+    }
+    Slot &at(long i) { return slots[i % ring]; }
+    void convert(long i, Slot &x) {
+        int p = c.p;
+        std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
+        std::copy_n(x.raw.data(), B * p, window.data() + (B + shift) * p);
+        const long phase = i ? 1 + (i - 1) % 45 : 0;
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, p, span, 1.f,
+                    folded.data() + phase * B * span, span, window.data() + (B - 32) * p, p, 0.f,
+                    force32.data(), p);
+        std::copy_n(force32.data(), B * p, x.force.data());
+        if (!i && shift)
+            std::fill_n(x.force.data(), shift * p, 0.);
+        int count = 0;
+        for (int j = 0; j < p; j++) {
+            for (int b = 0; b < B; b++)
+                if (x.force[b * p + j] != 0.) {
+                    active[count++] = j;
+                    break;
+                }
+        }
+        if (!count) {
+            std::fill(x.acc.begin(), x.acc.end(), 0.);
+            return;
+        }
+        if (count >= 40) {
+            std::copy_n(x.force.data(), B * p, force32.data());
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, p, 1., force32.data(), p,
+                        drive32.data(), N, 0., project32.data(), N);
+            std::copy_n(project32.data(), B * N, x.acc.data());
+            return;
+        }
+        if (count < p / 3) {
+            for (int j = 0; j < count; j++)
+                std::copy_n(c.drive + active[j] * N, N, drives.data() + j * N);
+            for (int t = 0; t < B; t++)
+                for (int j = 0; j < count; j++)
+                    packed[t * count + j] = x.force[t * p + active[j]];
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, count, 1., packed.data(),
+                        count, drives.data(), N, 0., x.acc.data(), N);
+        } else {
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, p, 1., x.force.data(), p,
+                        c.drive, N, 0., x.acc.data(), N);
+        }
+    }
+    void advance(long i, Slot &x) {
+        auto run = [&](int from, int count) {
+            if (count)
+                music_block(&mech, count, c.mass, c.k, c.patterns, c.weights,
+                            x.lift.data() + 2 * c.heads * from, x.acc.data() + N * from);
+        };
+        int t = 0;
+        if (x.change >= 0) {
+            t = x.change;
+            if (i)
+                run(0, t);
+            mech.delta.swap(x.delta);
+        }
+        run(t, B - t);
+    }
+    void radiate(Slot &x) {
+        int width = 2 * c.len;
+        std::copy_n(x.acc.data(), B * N, acc32.data());
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, B, width, N, .08f, acc32.data(), N,
+                    mic32.data(), N, 0.f, radiate32.data(), width);
+        for (int t = 0; t < B; t++) {
+            auto dst = overlap.data() + 2 * (t + c.off);
+            for (int j = 0; j < width; j++)
+                dst[j] += radiate32[t * width + j];
+        }
+        std::copy_n(overlap.data(), 2 * B, x.pickup);
+        std::memmove(overlap.data(), overlap.data() + 2 * B, 2 * (c.off + c.len) * sizeof(double));
+        std::fill_n(overlap.data() + 2 * (c.off + c.len), 2 * B, 0.);
+    }
+    // Stage 0 (strike and wire forces) feeds stage 2 (drive forces).
+    // Stage 3 (mechanics) waits for stages 1 (loss control) and 2.
+    // Stage 4 convolves in parallel with 3, then waits for 3 and computes
+    // pickup (timing column 5). Publishing ready releases the entire slot.
+    void loop(int stage) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        AudioPolicy prio(live);
+        BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+        for (long i = 0;; i++) {
+            dispatch_semaphore_wait(work[stage], DISPATCH_TIME_FOREVER);
+            if (stage == 3)
+                dispatch_semaphore_wait(lossReady, DISPATCH_TIME_FOREVER);
+            if (stop)
+                return;
+            auto &x = at(i);
+            auto start = Clock::now();
+            try {
+                switch (stage) {
+                case 0:
+                    if (generate(source, x.cmds, x.ncmd, B, x.raw.data()))
+                        throw std::runtime_error("source");
+                    break;
+                case 1:
+                    if (x.reset >= 0) {
+                        control.ntail = 0;
+                        control.pedal = false;
+                        std::fill_n(control.held, 128, false);
+                        std::fill_n(control.headUp, 3, true);
+                        std::fill_n(control.base, 3, control.upper);
+                        std::fill_n(control.l, 66, 0.);
+                        std::memset(control.ramp, 0, sizeof(control.ramp));
+                    }
+                    control.run(i, x);
+                    break;
+                case 2:
+                    if (x.reset >= 0)
+                        std::fill(window.begin(), window.end(), 0);
+                    convert(i, x);
+                    break;
+                case 3:
+                    if (x.reset >= 0) {
+                        std::fill(mech.q.begin(), mech.q.end(), 0);
+                        std::fill(mech.v.begin(), mech.v.end(), 0);
+                        std::fill_n(mech.speed, 3, 0);
+                        std::fill_n(mech.height, 3, lifted_clearance);
+                    }
+                    advance(i, x);
+                    break;
+                case 4:
+                    if (x.reset >= 0) {
+                        std::fill(overlap.begin(), overlap.end(), 0);
+                        filter.clear();
+                    }
+                    filter.step(i, x.force.data(), x.corr);
+                    break;
+                }
+            } catch (...) {
+                stop = -1;
+                return;
+            }
+            x.finished[stage] = Clock::now();
+            x.cost[stage] = ms(start, x.finished[stage]);
+            switch (stage) {
+            case 0:
+                dispatch_semaphore_signal(work[2]);
+                break;
+            case 1:
+                dispatch_semaphore_signal(lossReady);
+                break;
+            case 2:
+                dispatch_semaphore_signal(work[3]);
+                dispatch_semaphore_signal(work[4]);
+                break;
+            case 3:
+                dispatch_semaphore_signal(work[5]);
+                break;
+            case 4: {
+                dispatch_semaphore_wait(work[5], DISPATCH_TIME_FOREVER);
+                if (stop)
+                    return;
+                auto a = Clock::now();
+                radiate(x);
+                x.finished[5] = Clock::now();
+                x.cost[5] = ms(a, x.finished[5]);
+                x.ready.store(true, std::memory_order_release);
+                break;
+            }
+            }
+        }
+    }
+    int submit(const Cmd *cmds, int count) {
+        if (stop || count < 0 || count > 256 || (count && !cmds))
+            return -1;
+        int reset = -1;
+        for (int j = 0; j < count; j++) {
+            const auto a = cmds[j];
+            // Bit test is valid even when compiling with fast math.
+            uint64_t bits;
+            std::memcpy(&bits, &a.value, sizeof(bits));
+            if ((bits >> 52 & 2047) == 2047 || a.value < 0 || a.frame >= B ||
+                (j && cmds[j - 1].frame > a.frame))
+                return -1;
+            if (a.key == 120)
+                reset = j;
+            else if (a.key != 123 && a.key != 0 &&
+                     !(a.key >= 21 && a.key <= 108 && a.value <= 20) &&
+                     !(a.key >= 149 && a.key <= 236 && a.value >= 1 && a.value <= 127 &&
+                       int(a.value) == a.value))
+                return -1;
+        }
+        if (nextIn - nextOut == ring)
+            return 0;
+        auto &x = at(nextIn++);
+        x.ready.store(false);
+        // Discard all pre-panic forces from this block. The live host
+        // delivers earlier audio up to the exact panic frame.
+        x.reset = reset < 0 ? -1 : int(cmds[reset].frame);
+        if (reset >= 0) {
+            cmds += reset;
+            count -= reset;
+        }
+        x.ncmd = count;
+        if (count)
+            std::copy_n(cmds, count, x.cmds);
+        if (reset >= 0)
+            x.cmds[0].frame = 0;
+        x.start = Clock::now();
+        dispatch_semaphore_signal(work[0]);
+        dispatch_semaphore_signal(work[1]);
+        return 1;
+    }
+    bool muted = false;
+    int read(double *stereo, Timing *stats) {
+        if (stop)
+            return -1;
+        if (nextOut == nextIn)
+            return 0;
+        auto &x = at(nextOut);
+        if (!x.ready.load(std::memory_order_acquire))
+            return 0;
+        for (int i = 0; i < 256; i++)
+            stereo[i] = x.pickup[i] + x.corr[i];
+        if (x.reset >= 0)
+            muted = true;
+        if (muted) {
+            int silence = B;
+            for (int j = 0; j < x.ncmd; j++)
+                if (x.cmds[j].key && x.cmds[j].value > 0) {
+                    silence = x.cmds[j].frame;
+                    muted = false;
+                    break;
+                }
+            std::fill_n(stereo, 2 * silence, 0.);
+        }
+        if (stats) {
+            std::copy_n(x.cost, stages, stats->stage);
+            stats->ready = ms(x.start, std::max(x.finished[4], x.finished[5]));
+        }
+        nextOut++;
+        return 1;
+    }
+};
+static Pipeline *poly_create(Config *c, void *src, Generate gen, bool realtime) {
+    if (!c || !src || !gen || c->p <= 0 || c->p > 472 || (c->heads != 1 && c->heads != 3))
+        return nullptr;
+    // Initialize Accelerate kernels before starting the device, on a
+    // throwaway receiver. The actual strike source and state stay at rest.
+    {
+        auto warm = std::make_unique<Pipeline>(
+            *c, c,
+            [](void *ctx, const Cmd *, size_t, size_t n, float *dst) {
+                std::fill_n(dst, n * static_cast<Config *>(ctx)->p, 1.e-9f);
+                return 0;
+            },
+            realtime);
+        for (int j = 0; j < 9; ++j)
+            warm->submit(nullptr, 0);
+        double out[256];
+        auto deadline = Clock::now() + std::chrono::seconds(10);
+        while (warm->nextOut < 8) {
+            if (Clock::now() > deadline)
+                return nullptr;
+            int rc = warm->read(out, nullptr);
+            if (rc < 0)
+                return nullptr;
+            if (!rc)
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    return new Pipeline(*c, src, gen, realtime);
+}
+} // namespace poly
+
+#include <CommonCrypto/CommonDigest.h>
+#include <fstream>
+#include <string>
+namespace poly {
+extern "C" {
+void *wire_create(const uint32_t *, size_t, size_t, bool);
+int wire_block(void *, const Cmd *, size_t, size_t, float *);
+void wire_drop(void *);
+}
+struct Instrument::Impl {
+    std::filesystem::path dir;
+    bool live;
+    std::vector<std::shared_ptr<void>> storage;
+    template <class T> const T *load(const char *name, size_t count, const char *expected) {
+        auto path = dir / name;
+        const size_t bytes = count * sizeof(T);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != std::streamoff(bytes))
+            throw std::runtime_error("Missing or wrong-sized model file: " + path.string());
+        file.seekg(0);
+        auto data = std::make_shared<std::vector<T>>(count);
+        if (!file.read(reinterpret_cast<char *>(data->data()), bytes))
+            throw std::runtime_error("Cannot read model file: " + path.string());
+        unsigned char hash[32];
+        CC_SHA256(data->data(), bytes, hash);
+        char hex[65];
+        for (int j = 0; j < 32; j++)
+            snprintf(hex + j * 2, 3, "%02x", hash[j]);
+        if (std::strcmp(hex, expected))
+            throw std::runtime_error("Model checksum mismatch: " + path.string());
+        storage.push_back(data);
+        return data->data();
+    }
+#include "bank.inc"
+    std::unique_ptr<void, decltype(&wire_drop)> source{
+        wire_create(ids, config.p, 8 - Pipeline::threads, live), wire_drop};
+    std::unique_ptr<Pipeline> pipeline;
+    explicit Impl(const std::filesystem::path &path, bool realtime) : dir(path), live(realtime) {
+        if (!source)
+            throw std::runtime_error("Could not initialize the embedded piano source");
+        pipeline.reset(poly_create(&config, source.get(), wire_block, live));
+        if (!pipeline)
+            throw std::runtime_error("Could not initialize the stereo renderer");
+    }
+};
+Instrument::Instrument(const std::filesystem::path &path, bool live)
+    : impl(std::make_unique<Impl>(path, live)) {}
+Instrument::~Instrument() = default;
+int Instrument::submit(const Cmd *e, int n) { return impl->pipeline->submit(e, n); }
+int Instrument::read(double *out, Timing *t) { return out ? impl->pipeline->read(out, t) : -1; }
+long Instrument::written() const { return impl->pipeline->nextIn; }
+long Instrument::consumed() const { return impl->pipeline->nextOut; }
+} // namespace poly

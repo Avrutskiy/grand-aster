@@ -1,0 +1,14 @@
+[package]
+name = "aster-wire-source"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+piano-core = { path = "engine/crates/piano-core", features = ["refined-cast", "serde"] }
+toml = "1.1"
+
+[lib]
+name = "aster_live_source"
+crate-type = ["staticlib"]

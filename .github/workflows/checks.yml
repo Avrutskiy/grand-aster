@@ -1,0 +1,15 @@
+name: Mac build and regression tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: ./build.sh
+      - run: ./tests/run.sh

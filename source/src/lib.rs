@@ -1,0 +1,136 @@
+// In-process bridge for the Grand Aster stereo renderer. One owner per source.
+use piano_core::{Event, TimedEvent, WireSource};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    slice,
+};
+
+#[repr(C)]
+pub struct Command {
+    frame: u32,
+    key: u32,
+    // Positive physical strike speed, zero key-up. Key 0 controls CC64.
+    value: f64,
+}
+
+pub struct Session {
+    source: WireSource,
+    events: Vec<TimedEvent>,
+    ports: Vec<(u8, usize, bool)>,
+}
+
+/// All pointer arguments must span their declared sizes. Ports are packed
+/// integers key*8 + slot*2 + bridge. No allocations for port/event routing
+/// after creation. Caller serializes process/drop on a given session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wire_create(
+    ids: *const u32,
+    n: usize,
+    workers: usize,
+    live: bool,
+) -> *mut Session {
+    catch_unwind(|| {
+        let fail = std::ptr::null_mut();
+        if ids.is_null() || n == 0 || n > 528 || !(1..=8).contains(&workers) {
+            return fail;
+        }
+        let mut ports = Vec::new();
+        for &id in unsafe { slice::from_raw_parts(ids, n) } {
+            if !(21..=108).contains(&(id / 8)) || id % 8 >= 6 {
+                return fail;
+            }
+            ports.push(((id / 8) as u8, (id % 8 / 2) as usize, id % 2 == 1));
+        }
+        let Ok(model) = toml::from_str(include_str!("../model/276a.toml")) else {
+            return fail;
+        };
+        let Ok(source) = WireSource::with_workers(model, 128, workers, live) else {
+            return fail;
+        };
+        Box::into_raw(Box::new(Session {
+            source,
+            events: Vec::with_capacity(256),
+            ports,
+        }))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wire_block(
+    p: *mut Session,
+    commands: *const Command,
+    n: usize,
+    frames: usize,
+    out: *mut f32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null()
+            || out.is_null()
+            || frames == 0
+            || frames > 128
+            || n > 256
+            || (n > 0 && commands.is_null())
+        {
+            return -1;
+        }
+        let ctx = unsafe { &mut *p };
+        ctx.events.clear();
+        let mut prev = 0;
+        for i in 0..n {
+            let c = unsafe { &*commands.add(i) };
+            if c.frame < prev || c.frame as usize >= frames || !c.value.is_finite() || c.value < 0.
+            {
+                return -2;
+            }
+            prev = c.frame;
+            let note = c.key as u8;
+            let event = match c.key {
+                120 => Event::Control { cc: 120, value: 0 },
+                123 => Event::AllNotesOff,
+                0 => Event::Control {
+                    cc: 64,
+                    value: if c.value > 0. { 127 } else { 0 },
+                },
+                149..=236 if (1.0..=127.0).contains(&c.value) && c.value.fract() == 0. => {
+                    Event::NoteOn {
+                        note: note - 128,
+                        velocity: c.value as u8,
+                    }
+                }
+                21..=108 if c.value > 0. => Event::Strike {
+                    note,
+                    speed_mps: c.value,
+                },
+                21..=108 => Event::NoteOff { note, velocity: 0 },
+                _ => return -3,
+            };
+            ctx.events.push(TimedEvent {
+                frame: c.frame,
+                event,
+            });
+        }
+        ctx.source.process(&ctx.events, frames);
+        let count = ctx.ports.len();
+        let output = unsafe { slice::from_raw_parts_mut(out, frames * count) };
+        for (j, &(key, slot, bridge)) in ctx.ports.iter().enumerate() {
+            let forces = if bridge {
+                ctx.source.bridge(key)
+            } else {
+                ctx.source.front(key)
+            };
+            for i in 0..frames {
+                output[i * count + j] = forces[i][slot]
+            }
+        }
+        0
+    }))
+    .unwrap_or(-4)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wire_drop(p: *mut Session) {
+    if !p.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(p)) }));
+    }
+}

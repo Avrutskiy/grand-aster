@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+ <key>CFBundleIdentifier</key><string>io.github.avrutskiy.GrandAster</string>
+ <key>CFBundleName</key><string>Grand Aster</string>
+ <key>CFBundleExecutable</key><string>GrandAster</string>
+ <key>CFBundlePackageType</key><string>BNDL</string>
+ <key>CFBundleShortVersionString</key><string>0.1.0</string>
+ <key>CFBundleVersion</key><string>256</string>
+ <key>AudioComponents</key><array><dict>
+  <key>name</key><string>Avrutskiy: Grand Aster</string>
+  <key>description</key><string>Grand Aster piano</string>
+  <key>type</key><string>aumu</string>
+  <key>subtype</key><string>GAst</string>
+  <key>manufacturer</key><string>Avrt</string>
+  <key>factoryFunction</key><string>GrandAsterFactory</string>
+  <key>version</key><integer>256</integer>
+  <key>sandboxSafe</key><true/>
+ </dict></array>
+</dict>
+</plist>
