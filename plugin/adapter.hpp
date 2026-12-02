@@ -5,13 +5,21 @@
 #include <atomic>
 #include <bitset>
 #include <cmath>
+#ifdef _WIN32
+#include <chrono>
+#else
 #include <mach/mach_time.h>
+#endif
 
 namespace aster {
 using poly::Cmd;
+#ifdef _WIN32
+constexpr int lead = 8 * 128; // Allow the independent output workers to overlap.
+#else
 constexpr int lead = 4 * 128; // One assembled input block and three scheduled blocks.
+#endif
 constexpr int radius = 32;
-inline double latency(unsigned rate) { return (lead + 32 + (rate == 48000 ? 0 : radius)) / 48000.; }
+inline double latency(double rate) { return (lead + 32 + (rate == 48000 ? 0 : radius)) / 48000.; }
 
 // MIDI offsets are relative to the next render. Sort by offset, then arrival.
 struct Event {
@@ -78,15 +86,18 @@ class Inbox {
 class Adapter {
     static constexpr int phases = 1024, taps = 2 * radius + 1;
     poly::Instrument piano;
-    const unsigned rate;
+    const double rate;
+    const uint64_t scale, ticks;
     double coeff[phases][taps]{};
     double history[128][2]{}, block[256]{};
     uint64_t host = 0, native = 0, next = 0, audible = UINT64_MAX;
-    unsigned phase = 0;
+    uint64_t phase = 0;
     Cmd batch[256]{};
     int count = 0;
     bool resetPending = false;
+#ifndef _WIN32
     uint64_t poll, timeout;
+#endif
     double level = -1;
 
     // Keep the pipeline delay and converter phase even when no work is
@@ -124,6 +135,16 @@ class Adapter {
     // Consume each output exactly once. Hosts can pull several blocks per
     // callback and can render faster than real time on export.
     bool readOutput(bool offline) {
+#ifdef _WIN32
+        using Clock = std::chrono::steady_clock;
+        auto deadline = Clock::now() + std::chrono::milliseconds(offline ? 5000 : 50);
+        do {
+            int rc = piano.readRaw(block);
+            if (rc != 0)
+                return rc == 1;
+        } while (Clock::now() < deadline);
+        return false;
+#else
         auto deadline = mach_absolute_time() + (offline ? 100 * timeout : timeout);
         for (;;) {
             int rc = piano.readRaw(block);
@@ -134,14 +155,19 @@ class Adapter {
                 return false;
             mach_wait_until(now + poll);
         }
+#endif
     }
 
   public:
-    Adapter(const std::filesystem::path &dir, unsigned hz) : piano(dir, true), rate(hz) {
+    Adapter(const std::filesystem::path &dir, double hz)
+        : piano(dir, true), rate(hz), scale(hz == std::floor(hz) ? 1 : 1000000),
+          ticks(std::llround(hz * scale)) {
+#ifndef _WIN32
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
         poll = 12000ull * tb.denom / tb.numer;
         timeout = 50000000ull * tb.denom / tb.numer;
+#endif
         if (rate == 48000)
             return;
         double cutoff = .94 * std::min(1., rate / 48000.);
@@ -202,7 +228,7 @@ class Adapter {
                 l = history[native % 128][0];
                 r = history[native % 128][1];
             } else if (native >= audible) {
-                auto w = coeff[phase * phases / rate];
+                auto w = coeff[phase * phases / ticks];
                 for (int k = 0; k < taps; k++) {
                     auto x = history[(native - k) % 128];
                     l += w[k] * x[0];
@@ -214,8 +240,8 @@ class Adapter {
             right[i] = float(level * r);
             if (!std::isfinite(left[i]) || !std::isfinite(right[i]))
                 return false;
-            const unsigned advanced = phase + 48000;
-            const auto nextNative = native + advanced / rate;
+            const uint64_t advanced = phase + 48000 * scale;
+            const auto nextNative = native + advanced / ticks;
             // Submit as soon as no further host event can land in this
             // block, even at the end of a render slice. This gives workers
             // the time between callbacks without increasing output delay.
@@ -227,7 +253,7 @@ class Adapter {
                 count = 0;
             }
             native = nextNative;
-            phase = advanced % rate;
+            phase = advanced % ticks;
         }
         return true;
     }

@@ -1,5 +1,5 @@
 // Streaming equivalents of the archived 3-stage force converter and stereo FIRs.
-#include <Accelerate/Accelerate.h>
+
 #include <algorithm>
 #include <vector>
 #include <cstdint>

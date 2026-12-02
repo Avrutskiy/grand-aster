@@ -24,10 +24,10 @@ class Instrument {
     int read(double *, Timing * = nullptr);
     // Live adapter supplies the absolute block clock across silent gaps
     // and applies its own sample-accurate output mute.
-    int submitAt(const Cmd *, int, long block);
+    int submitAt(const Cmd *, int, int64_t block);
     int readRaw(double *);
-    long written() const;
-    long consumed() const;
+    int64_t written() const;
+    int64_t consumed() const;
 
   private:
     struct Impl;

@@ -1,16 +1,25 @@
-name: Mac build and regression tests
+name: Plugin builds and regression tests
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
   mac:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
-      - run: ./build.sh
+      - run: ./vst3/build.sh
       - run: ./tests/run.sh
       - run: ./tests/run.sh --sleep
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: ./vst3/build.ps1

@@ -2,13 +2,20 @@
 #include "mechanics.hpp"
 #include "transfer.hpp"
 #include "convolve.hpp"
+#ifdef _WIN32
+#include "win_workers.hpp"
+#include "win_pickup.hpp"
+#else
 #include "priority.hpp"
-#include <atomic>
-#include <mutex>
-#include <chrono>
-#include <thread>
+#include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#endif
+#include <atomic>
+#include <mutex>
+#include <semaphore>
+#include <chrono>
+#include <thread>
 #include <cstring>
 #include <stdexcept>
 namespace poly {
@@ -27,7 +34,10 @@ struct Config {
 constexpr int ring = 32, stages = 6;
 constexpr int shift = 32;
 struct Slot {
-    long clock = 0;
+#ifdef _WIN32
+    std::atomic<int> finishedOutputs{0};
+#endif
+    int64_t clock = 0;
     Cmd cmds[256];
     int ncmd = 0, change = -1, reset = -1;
     std::vector<float> raw, force;
@@ -36,6 +46,9 @@ struct Slot {
     std::vector<float> delta = std::vector<float>(NM);
     double pickup[256]{}, corr[256]{}, cost[stages]{};
     Time start, finished[stages];
+#if defined(_WIN32) || defined(ASTER_VST)
+    std::binary_semaphore done{0};
+#endif
     std::atomic<bool> ready{false};
     void init(Config c) {
         raw.resize(c.p * B);
@@ -99,7 +112,7 @@ struct Controls {
     }
     Cmd tail[256];
     int ntail = 0;
-    void run(long b, Slot &dst) {
+    void run(int64_t b, Slot &dst) {
         Cmd cmd[512];
         int total = ntail;
         std::copy_n(tail, ntail, cmd);
@@ -117,7 +130,7 @@ struct Controls {
         int e = 0;
         dst.change = -1;
         for (int i = 0; i < B; ++i) {
-            long t = b * B + i - shift;
+            int64_t t = b * B + i - shift;
             if (t < 0)
                 continue;
             bool tick = !t || t * 343 / 46080 != (t - 1) * 343 / 46080;
@@ -175,6 +188,9 @@ struct Pipeline {
     std::vector<int> active, cached;
     std::vector<float> compactForce, compactDrive;
     Vec overlap;
+#ifdef _WIN32
+    std::unique_ptr<Pickup> pickup;
+#endif
     std::vector<float> drive32, mic32, project32, acc32, radiate32;
     // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
     // all three phases repeat (5760 is divisible by 360). Impulse columns
@@ -197,8 +213,12 @@ struct Pipeline {
     std::thread workers[stages];
     dispatch_semaphore_t work[stages], lossReady;
     std::atomic<int> stop{0};
+#ifdef _WIN32
+    static constexpr int threads = 6;
+#else
     static constexpr int threads = 5;
-    long nextIn = 0, nextOut = 0;
+#endif
+    int64_t nextIn = 0, nextOut = 0;
     Pipeline(Config cfg, void *src, Generate gen, bool realtime)
         : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c),
           mech(c.heads, N), filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
@@ -211,6 +231,9 @@ struct Pipeline {
         project32.resize(N * B);
         acc32.resize(N * B);
         radiate32.resize(B * c.len * 2);
+#ifdef _WIN32
+        pickup = std::make_unique<Pickup>(mic32.data(), c.len);
+#endif
         prepare_fold();
         for (auto &x : slots)
             x.init(c);
@@ -247,12 +270,12 @@ struct Pipeline {
         if (lossReady)
             dispatch_release(lossReady);
     }
-    Slot &at(long i) { return slots[i % slots.size()]; }
-    void convert(long i, Slot &x) {
+    Slot &at(int64_t i) { return slots[i % slots.size()]; }
+    void convert(int64_t i, Slot &x) {
         int p = c.p;
         std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
         std::copy_n(x.raw.data(), B * p, window.data() + (B + shift) * p);
-        const long phase = i ? 1 + (i - 1) % 45 : 0;
+        const int64_t phase = i ? 1 + (i - 1) % 45 : 0;
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, p, span, 1.f,
                     folded.data() + phase * B * span, span, window.data() + (B - 32) * p, p, 0.f,
                     x.force.data(), p);
@@ -306,7 +329,7 @@ struct Pipeline {
         cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, count, 1., packed.data(),
                     count, drives.data(), N, 0., x.acc.data(), N);
     }
-    void advance(long i, Slot &x) {
+    void advance(int64_t i, Slot &x) {
         auto run = [&](int from, int count) {
             if (count)
                 music_block(&mech, count, c.mass, c.k, c.patterns, c.weights,
@@ -322,8 +345,11 @@ struct Pipeline {
         run(t, B - t);
     }
     void radiate(Slot &x) {
-        int width = 2 * c.len;
         std::copy_n(x.acc.data(), B * N, acc32.data());
+#ifdef _WIN32
+        pickup->process(acc32.data(), overlap.data()+2*c.off);
+#else
+        int width = 2 * c.len;
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, B, width, N, .08f, acc32.data(), N,
                     mic32.data(), N, 0.f, radiate32.data(), width);
         for (int t = 0; t < B; t++) {
@@ -331,6 +357,7 @@ struct Pipeline {
             for (int j = 0; j < width; j++)
                 dst[j] += radiate32[t * width + j];
         }
+#endif
         std::copy_n(overlap.data(), 2 * B, x.pickup);
         std::memmove(overlap.data(), overlap.data() + 2 * B, 2 * (c.off + c.len) * sizeof(double));
         std::fill_n(overlap.data() + 2 * (c.off + c.len), 2 * B, 0.);
@@ -340,10 +367,12 @@ struct Pipeline {
     // Stage 4 convolves in parallel with 3, then waits for 3 and computes
     // pickup (timing column 5). Publishing ready releases the entire slot.
     void loop(int stage) {
+#ifndef _WIN32
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        AudioPolicy prio(live);
         BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-        for (long i = 0;; i++) {
+#endif
+        AudioPolicy prio(live);
+        for (int64_t i = 0;; i++) {
             dispatch_semaphore_wait(work[stage], DISPATCH_TIME_FOREVER);
             if (stage == 3)
                 dispatch_semaphore_wait(lossReady, DISPATCH_TIME_FOREVER);
@@ -385,11 +414,20 @@ struct Pipeline {
                     break;
                 case 4:
                     if (x.reset >= 0) {
+#ifndef _WIN32
                         std::fill(overlap.begin(), overlap.end(), 0);
+#endif
                         filter.clear();
                     }
                     filter.step(i, x.force.data(), x.nonzero.data(), x.corr);
                     break;
+#ifdef _WIN32
+                case 5:
+                    if (x.reset >= 0)
+                        std::fill(overlap.begin(), overlap.end(), 0);
+                    radiate(x);
+                    break;
+#endif
                 }
             } catch (...) {
                 stop = -1;
@@ -411,6 +449,14 @@ struct Pipeline {
             case 3:
                 dispatch_semaphore_signal(work[5]);
                 break;
+#ifdef _WIN32
+            // Both output stages are independent. The last worker
+            // publishes the slot after observing the other's writes.
+            case 5:
+            case 4: {
+                if (x.finishedOutputs.fetch_add(1) == 0)
+                    break;
+#else
             case 4: {
                 dispatch_semaphore_wait(work[5], DISPATCH_TIME_FOREVER);
                 if (stop)
@@ -419,13 +465,17 @@ struct Pipeline {
                 radiate(x);
                 x.finished[5] = Clock::now();
                 x.cost[5] = ms(a, x.finished[5]);
+#endif
                 x.ready.store(true, std::memory_order_release);
+#if defined(_WIN32) || defined(ASTER_VST)
+                x.done.release();
+#endif
                 break;
             }
             }
         }
     }
-    int submit(const Cmd *cmds, int count, long clock = -1) {
+    int submit(const Cmd *cmds, int count, int64_t clock = -1) {
         if (stop || count < 0 || count > 256 || (count && !cmds))
             return -1;
         int reset = -1;
@@ -445,9 +495,12 @@ struct Pipeline {
                        int(a.value) == a.value))
                 return -1;
         }
-        if (nextIn - nextOut == long(slots.size()))
+        if (nextIn - nextOut == int64_t(slots.size()))
             return 0;
         auto &x = at(nextIn++);
+#ifdef _WIN32
+        x.finishedOutputs.store(0);
+#endif
         x.clock = clock < 0 ? nextIn - 1 : clock;
         x.ready.store(false);
         // Discard all pre-panic forces from this block. The live host
@@ -474,6 +527,10 @@ struct Pipeline {
         if (nextOut == nextIn)
             return 0;
         auto &x = at(nextOut);
+#if defined(_WIN32) || defined(ASTER_VST)
+        if (!x.done.try_acquire_for(std::chrono::milliseconds(2)))
+            return 0;
+#endif
         if (!x.ready.load(std::memory_order_acquire))
             return 0;
         for (int i = 0; i < 256; i++)
@@ -530,7 +587,6 @@ static Pipeline *poly_create(Config *c, void *src, Generate gen, bool realtime) 
 }
 } // namespace poly
 
-#include <CommonCrypto/CommonDigest.h>
 #include <fstream>
 #include <string>
 namespace poly {
@@ -553,7 +609,11 @@ struct Bank {
         if (!file.read(reinterpret_cast<char *>(data->data()), bytes))
             throw std::runtime_error("Cannot read model file: " + path.string());
         unsigned char hash[32];
+#ifdef _WIN32
+        hashTable(data->data(), bytes, hash);
+#else
         CC_SHA256(data->data(), bytes, hash);
+#endif
         char hex[65];
         for (int j = 0; j < 32; j++)
             snprintf(hex + j * 2, 3, "%02x", hash[j]);
@@ -598,10 +658,10 @@ Instrument::Instrument(const std::filesystem::path &path, bool live)
 Instrument::~Instrument() = default;
 int Instrument::submit(const Cmd *e, int n) { return impl->pipeline->submit(e, n); }
 int Instrument::read(double *out, Timing *t) { return out ? impl->pipeline->read(out, t) : -1; }
-int Instrument::submitAt(const Cmd *e, int n, long block) {
+int Instrument::submitAt(const Cmd *e, int n, int64_t block) {
     return impl->pipeline->submit(e, n, block);
 }
 int Instrument::readRaw(double *out) { return out ? impl->pipeline->read(out, nullptr, true) : -1; }
-long Instrument::written() const { return impl->pipeline->nextIn; }
-long Instrument::consumed() const { return impl->pipeline->nextOut; }
+int64_t Instrument::written() const { return impl->pipeline->nextIn; }
+int64_t Instrument::consumed() const { return impl->pipeline->nextOut; }
 } // namespace poly

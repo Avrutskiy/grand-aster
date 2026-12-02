@@ -1,5 +1,5 @@
 // Fixed-size, staggered stereo convolution. All storage is allocated at load.
-#include <Accelerate/Accelerate.h>
+#include <bit>
 #include <array>
 #include <vector>
 #include <algorithm>
@@ -8,8 +8,12 @@ namespace poly {
 using Vec = std::vector<double>;
 constexpr int B = 128, N = 1408, H = 64, NM = N * H;
 using Real = float;
+#ifdef _WIN32
+using FFT = std::unique_ptr<SplitFFT>;
+#else
 using FFT = FFTSetup;
 using Split = DSPSplitComplex;
+#endif
 using Wave = std::vector<Real>;
 struct Tier {
     int length, parts, delay, ports, step, log, nf;
@@ -17,10 +21,14 @@ struct Tier {
     Wave coeff, history, re, im, acc;
     std::vector<bool> active;
     Tier(int l, int k, int d, int p, const double *taps)
-        : length(l), parts(k), delay(d), ports(p), step(l / B), log(__builtin_ctz(2 * l)),
+        : length(l), parts(k), delay(d), ports(p), step(l / B), log(std::countr_zero(unsigned(2 * l))),
           nf(l + 1), coeff(4 * nf * k * p), history(2 * nf * k * p), re(2 * l), im(2 * l),
           acc(4 * nf), active(k * p) {
+#ifdef _WIN32
+        fft = std::make_unique<SplitFFT>(2*l);
+#else
         fft = vDSP_create_fftsetup(log, kFFTRadix2);
+#endif
         if (!fft)
             throw std::bad_alloc();
         for (int j = 0; j < p; ++j)
@@ -31,17 +39,23 @@ struct Tier {
                     forward(coeff.data() + ((j * k + part) * 2 + c) * 2 * nf);
                 }
     }
+#ifndef _WIN32
     ~Tier() { vDSP_destroy_fftsetup(fft); }
+#endif
     void forward(Real *out) {
         std::fill(re.begin() + length, re.end(), 0.);
         std::fill(im.begin(), im.end(), 0.);
+#ifdef _WIN32
+        fft->run(re.data(),im.data(),false);
+#else
         Split z{re.data(), im.data()};
         vDSP_fft_zip(fft, &z, 1, log, FFT_FORWARD);
+#endif
         std::copy_n(re.data(), nf, out);
         std::copy_n(im.data(), nf, out + nf);
     }
     // Input is a duplicated 2048-frame circular history, contiguous per wire.
-    void process(long block, const Wave &in, const std::vector<unsigned> &recent, Vec &sum) {
+    void process(int64_t block, const Wave &in, const std::vector<unsigned> &recent, Vec &sum) {
         int phase = block % step, slot = (block / step) % parts;
         int lo = ports * phase / step, hi = ports * (phase + 1) / step;
         std::fill(acc.begin(), acc.end(), 0.);
@@ -82,8 +96,12 @@ struct Tier {
                 re[2 * length - b] = re[b];
                 im[2 * length - b] = -im[b];
             }
+#ifdef _WIN32
+            fft->run(re.data(),im.data(),true);
+#else
             Split z{re.data(), im.data()};
             vDSP_fft_zip(fft, &z, 1, log, FFT_INVERSE);
+#endif
             for (int b = 0; b < 2 * length; b++)
                 sum[2 * ((offset + b) % 8192) + c] += re[b] / (2 * length);
         }
@@ -107,7 +125,7 @@ struct Filter {
             std::fill(tier->acc.begin(), tier->acc.end(), 0);
         }
     }
-    void step(long i, const float *force, const unsigned *nonzero, double *out) {
+    void step(int64_t i, const float *force, const unsigned *nonzero, double *out) {
         for (int j = 0; j < p; j++) {
             auto x = in.data() + 4096 * j + i % 16 * B;
             // Bit 15 describes the old contents of this circular slot.

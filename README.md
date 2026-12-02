@@ -1,6 +1,27 @@
 # Grand Aster
 
-Grand Aster is a stereo piano instrument for Apple Silicon Macs. It generates each strike from MIDI velocity and keeps the strings and the shared resonances ringing between notes. Version 0.1 offers one grand piano voicing as an Audio Unit (AUv2).
+Grand Aster is a physically modeled stereo grand piano. Each MIDI strike sets the strings and resonating body in motion. Version 0.1 includes one voicing, with a single output gain control.
+
+[Beta downloads and recordings](https://github.com/Avrutskiy/grand-aster/releases) · [How the piano works](HOW_IT_WORKS.md) · [Demo credits](DEMOS.md)
+
+## Install the beta
+
+| Download | Formats | Requirements |
+| --- | --- | --- |
+| Mac disk image | AUv2 and VST3 | Apple Silicon, macOS 26 or later |
+| Windows preview | VST3 | Windows 10 or 11 x64, AVX2 and FMA |
+
+Quit your audio applications before installing. On Mac, open the disk image and copy `GrandAster.component` to `~/Library/Audio/Plug-Ins/Components/` or `GrandAster.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Use Finder’s **Go → Go to Folder** to reach these folders. The Mac builds are ad hoc signed and have not been notarized. macOS may block downloaded copies. You can build the source locally.
+
+On Windows, extract the download to an empty folder. From that folder in PowerShell run the following command.
+
+```powershell
+tar -xf "$HOME\Downloads\Grand-Aster-0.1.0-rc.4-Windows-x64-VST3-preview.tar.gz"
+```
+
+Copy the entire `GrandAster.vst3` folder to `%LOCALAPPDATA%\Programs\Common\VST3`. Create the folder if needed. The Windows build is unsigned and experimental. It can miss audio deadlines on an Intel i7-9750H. Use offline rendering if live playback breaks up. The instrument uses the CPU and needs no GPU.
+
+Reopen the host and rescan plugins if needed. In REAPER, insert **VST3i Grand Aster** or **AUi Grand Aster** on a track. Drop in a MIDI file, or arm the track, enable input monitoring and select your keyboard.
 
 ## Play
 
@@ -15,13 +36,13 @@ In GarageBand, create a software instrument track. Open Smart Controls, expand P
 | All Sound Off (CC120) | Silences the piano and clears sustain. |
 | Output gain | Adjusts both channels from −60 to +12 dB. The default is −8 dB. The host saves this setting with the project. |
 
-The plugin uses the host’s parameter view, MIDI input and audio device. It reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
+The plugin uses the host’s parameter view, MIDI input and audio device. On Mac it reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. Windows reports 22 ms at 48 kHz and about 22.7 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
 
 ## How the piano works
 
 Felt compression, a flexible hammer shank, coupled strings, bridge forces and changing damper contact all contribute to the sound. A reduced model of the resonating body feeds two virtual microphones. The [mechanism guide](HOW_IT_WORKS.md) follows a strike through each stage and explains the approximations used in this version.
 
-## Build and install
+## Build the Audio Unit from source
 
 Use an Apple Silicon Mac with macOS 15 or later, Apple command-line tools with C++23 support, and Rust with Cargo. The release candidate was built with Apple Clang 17 and Rust 1.99. The build targets the installed macOS major version by default.
 
@@ -38,9 +59,15 @@ Quit the host, then copy `build/GrandAster.component` to `~/Library/Audio/Plug-I
 auval -v aumu GAst Avrt -oop
 ```
 
+## Build VST3 from source
+
+Install Git, CMake 3.25 or later, and Rust with Cargo. On Apple Silicon use the tools listed above and run `./vst3/build.sh`. On Windows use Visual Studio 2022 with the Desktop development with C++ workload and the x64 MSVC Rust toolchain. Run `./vst3/build.ps1` in PowerShell.
+
+The build scripts check model hashes, fetch pinned dependencies, build the instrument and run both a note test and Steinberg’s validator. Copy `build/vst/VST3/Release/GrandAster.vst3` as described above. The Mac script builds the Audio Unit too.
+
 ## Checks and scope
 
-The test host initializes the built component on a 256 KiB thread stack and checks MIDI, gain recall, panic, latency and rendering with changing buffer sizes at 44.1, 48 and 96 kHz. Run `./tests/run.sh --timing` for a silent, paced 64-key test. It reports callback overruns and missed deadlines, including late wakes of the test host.
+The Audio Unit test host initializes the built component on a 256 KiB thread stack and checks MIDI, gain recall, panic, latency and rendering with changing buffer sizes at 44.1, 48 and 96 kHz. Run `./tests/run.sh --timing` for a silent, paced 64-key test. It reports callback overruns and missed deadlines, including late wakes of the test host.
 
 Run `./tests/run.sh --sleep` to check offline rendering, wake-up after silence and a sustained chord at 44.1 and 48 kHz.
 

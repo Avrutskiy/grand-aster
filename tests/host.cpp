@@ -274,7 +274,7 @@ int main(int argc, char **argv) {
     require(factory, "factory");
     // Temporary registration in this test process. No installation or device required.
     AudioComponentDescription desc{'aumu', 'GAtS', 'Avrt', 0, 0};
-    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 257, factory);
+    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 258, factory);
     require(component, "register");
     if (argc == 4 && std::string(argv[2]) == "--reference") {
         reference(component, argv[3]);

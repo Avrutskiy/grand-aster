@@ -1,4 +1,8 @@
+#ifdef _WIN32
+#include "win_math.hpp"
+#else
 #include <Accelerate/Accelerate.h>
+#endif
 #include <vector>
 // Moving E4 damper. Upward displacement is positive throughout.
 #include <array>
@@ -67,6 +71,14 @@ struct Music {
             auto a = R.data() + b * G;
             for (int j = 0; j < G; ++j)
                 a[j * G + j] += 1.;
+#ifdef _WIN32
+            using Block = Eigen::Matrix<double, G, G>;
+            Eigen::Map<Block> matrix(a);
+            Eigen::LLT<Block> factor(matrix);
+            if (factor.info() != Eigen::Success)
+                return 1;
+            matrix = factor.solve(Block::Identity());
+#else
             char tri = 'L';
             int size = G, info;
             dpotrf_(&tri, &size, a, &size, &info);
@@ -75,6 +87,7 @@ struct Music {
             dpotri_(&tri, &size, a, &size, &info);
             if (info)
                 return info;
+#endif
             for (int i = 0; i < G; ++i)
                 for (int j = 0; j < i; ++j)
                     a[i * G + j] = a[j * G + i];

@@ -11,3 +11,11 @@ The software is licensed under [GPL-3.0-or-later](LICENSE). The included [Apple 
 - A. Stulov, [Experimental and computational studies of piano hammers](https://www.ioc.ee/~stulov/actaa2005.pdf), Table 3, informed the felt response.
 
 The instrument uses derived numerical parameters and response tables. The original CAD models, meshes and textures are excluded. The software license does not relicense those reference works.
+
+## VST3 builds
+
+The VST3 interface uses [Steinberg's VST 3 SDK 3.8.1](https://github.com/steinbergmedia/vst3sdk/tree/3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96) under the MIT license. The Windows build also uses unmodified [Eigen 3.4.0](https://gitlab.com/libeigen/eigen/-/tree/3147391d946bb4b6c68edd901f2add6ac1f31f8c) with MPL-2.0-only modules enabled. The bundle includes the applicable notices.
+
+## Demo performances
+
+The [demo credits](DEMOS.md) identify the MAESTRO v3.0.0 performances and the separate CC BY-NC-SA 4.0 terms for the MP3s.
