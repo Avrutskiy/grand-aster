@@ -223,6 +223,46 @@ void timing(AudioComponent component, unsigned rate, unsigned slice) {
                 durations[size_t(.999 * (durations.size() - 1))], durations.back(), peak);
     std::fflush(stdout);
 }
+// Exercise both kinds of wake: a strike from settled rest, and a pedal
+// followed by a strike after the previous note has decayed.
+Signal wakePassage(AudioComponent component, unsigned rate) {
+    AudioUnit unit = openUnit(component, rate);
+    UInt32 offline = 1;
+    check(AudioUnitSetProperty(unit, kAudioUnitProperty_OfflineRender, 0, 0, &offline,
+                               sizeof offline), "offline render");
+    Event events[] = {{13 * rate + 17, 0x90, 64, 64},
+                      {14 * rate, 0x80, 64, 0},
+                      {37 * rate + 19, 0xb0, 64, 127},
+                      {37 * rate + 503, 0x90, 40, 64},
+                      {37 * rate + 550, 0x90, 76, 64},
+                      {38 * rate, 0xb0, 123, 0},
+                      {39 * rate, 0xb0, 64, 0}};
+    Signal audio(40 * rate);
+    for (unsigned t = 0; t < audio.size(); t += 511) {
+        unsigned n = std::min(511u, unsigned(audio.size()) - t);
+        for (auto e : events)
+            if (e.t >= t && e.t < t + n)
+                check(MusicDeviceMIDIEvent(unit, e.status, e.key, e.value, e.t - t), "MIDI");
+        render(unit, t, n, audio.data() + t);
+    }
+    closeUnit(unit);
+    return audio;
+}
+
+void sleepTest(AudioComponent component, unsigned rate) {
+    auto audio = wakePassage(component, rate);
+    double peak[40]{};
+    for (unsigned t = 0; t < audio.size(); t++)
+        for (float x : audio[t]) {
+            require(std::isfinite(x), "invalid wake audio");
+            peak[t / rate] = std::max(peak[t / rate], std::abs(double(x)));
+        }
+    require(peak[12] == 0 && peak[36] == 0, "expected silence");
+    require(peak[13] > .001 && peak[37] > .001 && peak[38] > .0001,
+            "missing strike or sustained sound after sleep");
+    std::printf("%u Hz: sleep, wake and sustain passed\n", rate);
+}
+
 int main(int argc, char **argv) {
     require(argc >= 2, "pass path to bundle executable");
     auto lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -245,7 +285,12 @@ int main(int argc, char **argv) {
         timing(component, 44100, 512);
         return 0;
     }
-    require(argc == 2, "expected --reference FILE or --timing");
+    if (argc == 3 && std::string(argv[2]) == "--sleep") {
+        sleepTest(component, 44100);
+        sleepTest(component, 48000);
+        return 0;
+    }
+    require(argc == 2, "expected --reference FILE, --sleep or --timing");
     for (unsigned rate : {48000, 44100, 96000}) {
         auto fixed = run(component, rate, false);
         auto varied = run(component, rate, true);

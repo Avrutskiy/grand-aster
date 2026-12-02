@@ -42,7 +42,9 @@ auval -v aumu GAst Avrt -oop
 
 The test host initializes the built component on a 256 KiB thread stack and checks MIDI, gain recall, panic, latency and rendering with changing buffer sizes at 44.1, 48 and 96 kHz. Run `./tests/run.sh --timing` for a silent, paced 64-key test. It reports callback overruns and missed deadlines, including late wakes of the test host.
 
-The instrument uses several worker threads per instance. Timing depends on the host, buffer size, other tracks and available CPU time. Half-pedaling and soft-pedal controls are outside the scope of v0.1.
+Run `./tests/run.sh --sleep` to check offline rendering, wake-up after silence and a sustained chord at 44.1 and 48 kHz.
+
+The instrument uses several worker threads per instance. Instances in the same host process share read-only model tables. When all keys and the sustain pedal are released and both channels stay below −160 dBFS before gain for half a second, the engine pauses and outputs silence. This can take several seconds after loading or after the last note. MIDI wakes the engine, and the host clock continues throughout the pause. Timing depends on the host, buffer size, other tracks and available CPU time. Half-pedaling and soft-pedal controls are outside the scope of v0.1.
 
 ## License and credits
 

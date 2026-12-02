@@ -15,6 +15,7 @@ std::filesystem::path resources() {
 }
 } // namespace
 class GrandAster final : public ausdk::MusicDeviceBase {
+    std::atomic<UInt32> offline{0};
     aster::Inbox input;
     std::unique_ptr<aster::Adapter> adapter;
     unsigned rate() { return unsigned(Output(0).GetStreamFormat().mSampleRate); }
@@ -39,6 +40,33 @@ class GrandAster final : public ausdk::MusicDeviceBase {
         double hz = fmt.mSampleRate;
         return fmt.mChannelsPerFrame == 2 && hz >= 32000 && hz <= 192000 && hz == std::floor(hz) &&
                AUBase::ValidFormat(scope, bus, fmt);
+    }
+    OSStatus GetPropertyInfo(AudioUnitPropertyID id, AudioUnitScope s, AudioUnitElement e,
+                             UInt32 &size, bool &writable) override {
+        if (id == kAudioUnitProperty_OfflineRender && s == kAudioUnitScope_Global && !e) {
+            size = sizeof(UInt32);
+            writable = true;
+            return noErr;
+        }
+        return MusicDeviceBase::GetPropertyInfo(id, s, e, size, writable);
+    }
+    OSStatus GetProperty(AudioUnitPropertyID id, AudioUnitScope s, AudioUnitElement e,
+                         void *data) override {
+        if (id == kAudioUnitProperty_OfflineRender && s == kAudioUnitScope_Global && !e) {
+            *static_cast<UInt32 *>(data) = offline.load();
+            return noErr;
+        }
+        return MusicDeviceBase::GetProperty(id, s, e, data);
+    }
+    OSStatus SetProperty(AudioUnitPropertyID id, AudioUnitScope s, AudioUnitElement e,
+                         const void *data, UInt32 size) override {
+        if (id == kAudioUnitProperty_OfflineRender && s == kAudioUnitScope_Global && !e) {
+            if (size != sizeof(UInt32) || !data)
+                return kAudioUnitErr_InvalidPropertyValue;
+            offline = *static_cast<const UInt32 *>(data) != 0;
+            return noErr;
+        }
+        return MusicDeviceBase::SetProperty(id, s, e, data, size);
     }
     Float64 GetLatency() noexcept override { return aster::latency(rate()); }
     bool SupportsTail() noexcept override { return true; }
@@ -110,7 +138,8 @@ class GrandAster final : public ausdk::MusicDeviceBase {
         float db = GetParameterRT(0);
         if (!std::isfinite(db))
             db = -8.f;
-        if (adapter->render(input, l, r, frames, std::pow(10., std::clamp(db, -60.f, 12.f) / 20.)))
+        if (adapter->render(input, l, r, frames, std::pow(10., std::clamp(db, -60.f, 12.f) / 20.),
+                            offline.load()))
             return noErr;
         std::fill_n(l, frames, 0.f);
         std::fill_n(r, frames, 0.f);

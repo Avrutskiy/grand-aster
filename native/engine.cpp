@@ -4,6 +4,7 @@
 #include "convolve.hpp"
 #include "priority.hpp"
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <thread>
 #include <dispatch/dispatch.h>
@@ -26,16 +27,19 @@ struct Config {
 constexpr int ring = 32, stages = 6;
 constexpr int shift = 32;
 struct Slot {
+    long clock = 0;
     Cmd cmds[256];
     int ncmd = 0, change = -1, reset = -1;
-    std::vector<float> raw;
-    Vec force, acc, lift;
+    std::vector<float> raw, force;
+    std::vector<unsigned> nonzero;
+    Vec acc, lift;
     std::vector<float> delta = std::vector<float>(NM);
     double pickup[256]{}, corr[256]{}, cost[stages]{};
     Time start, finished[stages];
     std::atomic<bool> ready{false};
     void init(Config c) {
         raw.resize(c.p * B);
+        nonzero.resize(c.p);
         force.resize(c.p * B);
         acc.resize(N * B);
         lift.resize(2 * B * c.heads);
@@ -161,15 +165,17 @@ struct Pipeline {
     void *source;
     Generate generate;
     bool live;
-    Slot slots[ring];
+    // The live adapter queues four blocks. Keep spare capacity for warm-up.
+    std::vector<Slot> slots;
     Controls control;
     Music mech;
     Filter filter;
     std::vector<float> window;
     Vec packed, drives;
-    std::vector<int> active;
+    std::vector<int> active, cached;
+    std::vector<float> compactForce, compactDrive;
     Vec overlap;
-    std::vector<float> drive32, mic32, force32, project32, acc32, radiate32;
+    std::vector<float> drive32, mic32, project32, acc32, radiate32;
     // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
     // all three phases repeat (5760 is divisible by 360). Impulse columns
     // include the initial zero extension in a separate block-zero matrix.
@@ -194,12 +200,14 @@ struct Pipeline {
     static constexpr int threads = 5;
     long nextIn = 0, nextOut = 0;
     Pipeline(Config cfg, void *src, Generate gen, bool realtime)
-        : c(cfg), source(src), generate(gen), live(realtime), control(c), mech(c.heads, N),
-          filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
+        : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c),
+          mech(c.heads, N), filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
           overlap((B + c.off + c.len) * 2) {
+        cached.reserve(c.p);
+        compactForce.resize(B * c.p);
+        compactDrive.resize(N * c.p);
         drive32.assign(c.drive, c.drive + c.p * N);
         mic32.assign(c.mic, c.mic + c.len * 2 * N);
-        force32.resize(c.p * B);
         project32.resize(N * B);
         acc32.resize(N * B);
         radiate32.resize(B * c.len * 2);
@@ -239,7 +247,7 @@ struct Pipeline {
         if (lossReady)
             dispatch_release(lossReady);
     }
-    Slot &at(long i) { return slots[i % ring]; }
+    Slot &at(long i) { return slots[i % slots.size()]; }
     void convert(long i, Slot &x) {
         int p = c.p;
         std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
@@ -247,41 +255,56 @@ struct Pipeline {
         const long phase = i ? 1 + (i - 1) % 45 : 0;
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, p, span, 1.f,
                     folded.data() + phase * B * span, span, window.data() + (B - 32) * p, p, 0.f,
-                    force32.data(), p);
-        std::copy_n(force32.data(), B * p, x.force.data());
+                    x.force.data(), p);
         if (!i && shift)
-            std::fill_n(x.force.data(), shift * p, 0.);
+            std::fill_n(x.force.data(), shift * p, 0.f);
+        // Keep the converter's float output. Scan it once in memory order
+        // for the projection and all three convolution tiers.
+        std::fill(x.nonzero.begin(), x.nonzero.end(), 0u);
+        for (int t = 0; t < B; t++)
+            for (int j = 0; j < p; j++)
+                x.nonzero[j] |= unsigned(x.force[t * p + j] != 0.f);
         int count = 0;
-        for (int j = 0; j < p; j++) {
-            for (int b = 0; b < B; b++)
-                if (x.force[b * p + j] != 0.) {
-                    active[count++] = j;
-                    break;
-                }
-        }
+        for (int j = 0; j < p; j++)
+            if (x.nonzero[j])
+                active[count++] = j;
         if (!count) {
             std::fill(x.acc.begin(), x.acc.end(), 0.);
             return;
         }
         if (count >= 40) {
-            std::copy_n(x.force.data(), B * p, force32.data());
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, p, 1., force32.data(), p,
-                        drive32.data(), N, 0., project32.data(), N);
+            auto force = x.force.data(), drive = drive32.data();
+            int width = p;
+            // Exclude only exactly zero columns. Keep the port order and
+            // reuse packed drive rows until the sounding port set changes.
+            if (count < p / 2) {
+                width = count;
+                if (int(cached.size()) != count ||
+                    !std::equal(cached.begin(), cached.end(), active.begin())) {
+                    cached.resize(count);
+                    for (int j = 0; j < count; j++) {
+                        cached[j] = active[j];
+                        std::copy_n(drive + active[j] * N, N, compactDrive.data() + j * N);
+                    }
+                }
+                for (int t = 0; t < B; t++)
+                    for (int j = 0; j < count; j++)
+                        compactForce[t * count + j] = force[t * p + active[j]];
+                force = compactForce.data();
+                drive = compactDrive.data();
+            }
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, width, 1., force, width,
+                        drive, N, 0., project32.data(), N);
             std::copy_n(project32.data(), B * N, x.acc.data());
             return;
         }
-        if (count < p / 3) {
+        for (int j = 0; j < count; j++)
+            std::copy_n(c.drive + active[j] * N, N, drives.data() + j * N);
+        for (int t = 0; t < B; t++)
             for (int j = 0; j < count; j++)
-                std::copy_n(c.drive + active[j] * N, N, drives.data() + j * N);
-            for (int t = 0; t < B; t++)
-                for (int j = 0; j < count; j++)
-                    packed[t * count + j] = x.force[t * p + active[j]];
-            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, count, 1., packed.data(),
-                        count, drives.data(), N, 0., x.acc.data(), N);
-        } else {
-            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, p, 1., x.force.data(), p,
-                        c.drive, N, 0., x.acc.data(), N);
-        }
+                packed[t * count + j] = x.force[t * p + active[j]];
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, count, 1., packed.data(),
+                    count, drives.data(), N, 0., x.acc.data(), N);
     }
     void advance(long i, Slot &x) {
         auto run = [&](int from, int count) {
@@ -344,12 +367,12 @@ struct Pipeline {
                         std::fill_n(control.l, 66, 0.);
                         std::memset(control.ramp, 0, sizeof(control.ramp));
                     }
-                    control.run(i, x);
+                    control.run(x.clock, x);
                     break;
                 case 2:
                     if (x.reset >= 0)
                         std::fill(window.begin(), window.end(), 0);
-                    convert(i, x);
+                    convert(x.clock, x);
                     break;
                 case 3:
                     if (x.reset >= 0) {
@@ -365,7 +388,7 @@ struct Pipeline {
                         std::fill(overlap.begin(), overlap.end(), 0);
                         filter.clear();
                     }
-                    filter.step(i, x.force.data(), x.corr);
+                    filter.step(i, x.force.data(), x.nonzero.data(), x.corr);
                     break;
                 }
             } catch (...) {
@@ -402,7 +425,7 @@ struct Pipeline {
             }
         }
     }
-    int submit(const Cmd *cmds, int count) {
+    int submit(const Cmd *cmds, int count, long clock = -1) {
         if (stop || count < 0 || count > 256 || (count && !cmds))
             return -1;
         int reset = -1;
@@ -422,9 +445,10 @@ struct Pipeline {
                        int(a.value) == a.value))
                 return -1;
         }
-        if (nextIn - nextOut == ring)
+        if (nextIn - nextOut == long(slots.size()))
             return 0;
         auto &x = at(nextIn++);
+        x.clock = clock < 0 ? nextIn - 1 : clock;
         x.ready.store(false);
         // Discard all pre-panic forces from this block. The live host
         // delivers earlier audio up to the exact panic frame.
@@ -444,7 +468,7 @@ struct Pipeline {
         return 1;
     }
     bool muted = false;
-    int read(double *stereo, Timing *stats) {
+    int read(double *stereo, Timing *stats, bool raw = false) {
         if (stop)
             return -1;
         if (nextOut == nextIn)
@@ -464,7 +488,8 @@ struct Pipeline {
                     muted = false;
                     break;
                 }
-            std::fill_n(stereo, 2 * silence, 0.);
+            if (!raw)
+                std::fill_n(stereo, 2 * silence, 0.);
         }
         if (stats) {
             std::copy_n(x.cost, stages, stats->stage);
@@ -487,7 +512,7 @@ static Pipeline *poly_create(Config *c, void *src, Generate gen, bool realtime) 
                 return 0;
             },
             realtime);
-        for (int j = 0; j < 9; ++j)
+        for (int j = 0; j < 8; ++j)
             warm->submit(nullptr, 0);
         double out[256];
         auto deadline = Clock::now() + std::chrono::seconds(10);
@@ -514,9 +539,8 @@ void *wire_create(const uint32_t *, size_t, size_t, bool);
 int wire_block(void *, const Cmd *, size_t, size_t, float *);
 void wire_drop(void *);
 }
-struct Instrument::Impl {
+struct Bank {
     std::filesystem::path dir;
-    bool live;
     std::vector<std::shared_ptr<void>> storage;
     template <class T> const T *load(const char *name, size_t count, const char *expected) {
         auto path = dir / name;
@@ -539,10 +563,29 @@ struct Instrument::Impl {
         return data->data();
     }
 #include "bank.inc"
+    explicit Bank(const std::filesystem::path &path) : dir(path) {}
+};
+
+// Only initialization takes the lock. The last instance releases the bank.
+static std::shared_ptr<const Bank> sharedBank(const std::filesystem::path &path) {
+    static std::mutex mutex;
+    static std::weak_ptr<const Bank> cache;
+    std::lock_guard lock(mutex);
+    if (auto bank = cache.lock(); bank && bank->dir == path)
+        return bank;
+    auto bank = std::make_shared<Bank>(path);
+    cache = bank;
+    return bank;
+}
+struct Instrument::Impl {
+    bool live;
+    std::shared_ptr<const Bank> bank;
+    Config config = bank->config;
     std::unique_ptr<void, decltype(&wire_drop)> source{
-        wire_create(ids, config.p, 8 - Pipeline::threads, live), wire_drop};
+        wire_create(bank->ids, config.p, 8 - Pipeline::threads, live), wire_drop};
     std::unique_ptr<Pipeline> pipeline;
-    explicit Impl(const std::filesystem::path &path, bool realtime) : dir(path), live(realtime) {
+    explicit Impl(const std::filesystem::path &path, bool realtime)
+        : live(realtime), bank(sharedBank(path)) {
         if (!source)
             throw std::runtime_error("Could not initialize the embedded piano source");
         pipeline.reset(poly_create(&config, source.get(), wire_block, live));
@@ -555,6 +598,10 @@ Instrument::Instrument(const std::filesystem::path &path, bool live)
 Instrument::~Instrument() = default;
 int Instrument::submit(const Cmd *e, int n) { return impl->pipeline->submit(e, n); }
 int Instrument::read(double *out, Timing *t) { return out ? impl->pipeline->read(out, t) : -1; }
+int Instrument::submitAt(const Cmd *e, int n, long block) {
+    return impl->pipeline->submit(e, n, block);
+}
+int Instrument::readRaw(double *out) { return out ? impl->pipeline->read(out, nullptr, true) : -1; }
 long Instrument::written() const { return impl->pipeline->nextIn; }
 long Instrument::consumed() const { return impl->pipeline->nextOut; }
 } // namespace poly

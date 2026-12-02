@@ -121,7 +121,11 @@ pub unsafe extern "C" fn wire_block(
         ctx.source.process(&ctx.events, frames);
         let count = ctx.ports.len();
         let output = unsafe { slice::from_raw_parts_mut(out, frames * count) };
+        output.fill(0.0);
         for (j, &(key, slot, bridge)) in ctx.ports.iter().enumerate() {
+            if !ctx.source.rendered(key) {
+                continue;
+            }
             let forces = if bridge {
                 ctx.source.bridge(key)
             } else {

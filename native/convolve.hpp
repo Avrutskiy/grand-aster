@@ -41,7 +41,7 @@ struct Tier {
         std::copy_n(im.data(), nf, out + nf);
     }
     // Input is a duplicated 2048-frame circular history, contiguous per wire.
-    void process(long block, const Wave &in, Vec &sum) {
+    void process(long block, const Wave &in, const std::vector<unsigned> &recent, Vec &sum) {
         int phase = block % step, slot = (block / step) % parts;
         int lo = ports * phase / step, hi = ports * (phase + 1) / step;
         std::fill(acc.begin(), acc.end(), 0.);
@@ -49,7 +49,7 @@ struct Tier {
         for (int j = lo; j < hi; j++) {
             const Real *x = in.data() + 4096 * j + 2048 + (block % 16 + 1) * B - length;
             int id = j * parts + slot;
-            active[id] = std::any_of(x, x + length, [](double a) { return a != 0; });
+            active[id] = (recent[j] & ((1u << step) - 1)) != 0;
             if (active[id]) {
                 std::copy_n(x, length, re.data());
                 forward(history.data() + id * 2 * nf);
@@ -92,12 +92,14 @@ struct Tier {
 struct Filter {
     int p;
     Wave in;
+    std::vector<unsigned> recent;
     Vec sum;
     Tier first, middle, last;
     Filter(int ports, const double *taps)
-        : p(ports), in(ports * 4096), sum(8192 * 2), first(128, 4, 0, p, taps),
+        : p(ports), in(ports * 4096), recent(ports), sum(8192 * 2), first(128, 4, 0, p, taps),
           middle(512, 3, 512, p, taps), last(2048, 2, 2048, p, taps) {}
     void clear() {
+        std::fill(recent.begin(), recent.end(), 0u);
         std::fill(in.begin(), in.end(), 0);
         std::fill(sum.begin(), sum.end(), 0);
         for (auto tier : {&first, &middle, &last}) {
@@ -105,16 +107,25 @@ struct Filter {
             std::fill(tier->acc.begin(), tier->acc.end(), 0);
         }
     }
-    void step(long i, const double *force, double *out) {
+    void step(long i, const float *force, const unsigned *nonzero, double *out) {
         for (int j = 0; j < p; j++) {
             auto x = in.data() + 4096 * j + i % 16 * B;
-            for (int t = 0; t < B; t++)
-                x[t] = force[p * t + j];
+            // Bit 15 describes the old contents of this circular slot.
+            bool dirty = (recent[j] & (1u << 15)) != 0;
+            recent[j] = (recent[j] << 1) | nonzero[j];
+            if (nonzero[j]) {
+                for (int t = 0; t < B; t++)
+                    x[t] = force[p * t + j];
+            } else if (dirty) {
+                std::fill_n(x, B, 0.f);
+            } else {
+                continue;
+            }
             std::copy_n(x, B, x + 2048);
         }
-        first.process(i, in, sum);
-        middle.process(i, in, sum);
-        last.process(i, in, sum);
+        first.process(i, in, recent, sum);
+        middle.process(i, in, recent, sum);
+        last.process(i, in, recent, sum);
         auto y = sum.data() + 2 * (i % 64) * B;
         std::copy_n(y, 2 * B, out);
         std::fill_n(y, 2 * B, 0.);

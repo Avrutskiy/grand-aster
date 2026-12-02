@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <mach/mach_time.h>
 
@@ -88,12 +89,28 @@ class Adapter {
     uint64_t poll, timeout;
     double level = -1;
 
+    // Keep the pipeline delay and converter phase even when no work is
+    // submitted. Each bit belongs to one block in the scheduling window.
+    bool scheduled[lead / 128]{};
+    std::bitset<128> held;
+    bool pedal = false;
+    static constexpr unsigned quietLimit = 188; // just over half a second
+    unsigned quiet = 0;
+
     void command(Cmd e) {
         if (count == 256) {
             count = 0;
             command({0, 120, 0});
         }
+        quiet = 0;
+        if (e.key == 120 || e.key == 123)
+            held.reset();
+        else if (e.key == 0)
+            pedal = e.value > 0;
+        else
+            held[e.key % 128] = e.value > 0;
         if (e.key == 120) {
+            pedal = false;
             count = 0;
             audible = UINT64_MAX;
             for (auto &x : history)
@@ -106,10 +123,10 @@ class Adapter {
     }
     // Consume each output exactly once. Hosts can pull several blocks per
     // callback and can render faster than real time on export.
-    bool readOutput() {
-        auto deadline = mach_absolute_time() + timeout;
+    bool readOutput(bool offline) {
+        auto deadline = mach_absolute_time() + (offline ? 100 * timeout : timeout);
         for (;;) {
-            int rc = piano.read(block);
+            int rc = piano.readRaw(block);
             if (rc != 0)
                 return rc == 1;
             auto now = mach_absolute_time();
@@ -147,15 +164,28 @@ class Adapter {
         resetPending = true;
         level = -1;
     }
-    bool render(Inbox &input, float *left, float *right, unsigned frames, double gain) {
+    bool render(Inbox &input, float *left, float *right, unsigned frames, double gain,
+                bool offline = false) {
         input.collect(host);
         if (level < 0)
             level = gain;
         const double smoothing = 1 - std::exp(-1. / (.005 * rate));
         for (unsigned i = 0; i < frames; i++, host++) {
             while (next <= native) {
-                if (next >= lead && next % 128 == 0 && !readOutput())
-                    return false;
+                if (next >= lead && next % 128 == 0) {
+                    if (scheduled[(next % lead) / 128]) {
+                        if (!readOutput(offline))
+                            return false;
+                        // Measure both channels before host gain and mute.
+                        // Hidden initial damper motion must settle too.
+                        bool still = !pedal && held.none();
+                        for (double x : block)
+                            still &= std::abs(x) < 1.e-8;
+                        quiet = still ? std::min(quiet + 1, quietLimit) : 0;
+                    } else {
+                        std::fill_n(block, 256, 0.);
+                    }
+                }
                 for (int c = 0; c < 2; c++)
                     history[next % 128][c] = next >= audible ? block[2 * (next % 128) + c] : 0.;
                 ++next;
@@ -190,8 +220,10 @@ class Adapter {
             // block, even at the end of a render slice. This gives workers
             // the time between callbacks without increasing output delay.
             if (nextNative / 128 != native / 128) {
-                if (piano.submit(batch, count) != 1)
+                bool run = count || quiet < quietLimit;
+                if (run && piano.submitAt(batch, count, native / 128) != 1)
                     return false;
+                scheduled[(native % lead) / 128] = run;
                 count = 0;
             }
             native = nextNative;

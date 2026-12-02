@@ -13,3 +13,4 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: ./build.sh
       - run: ./tests/run.sh
+      - run: ./tests/run.sh --sleep

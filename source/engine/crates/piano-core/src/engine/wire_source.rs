@@ -1,10 +1,14 @@
 //! Fixed-mode, force-only source for the approved Aster capture ports.
 
 use super::{
-    DenormalGuard, Engine, EngineConfig, Event, PARALLEL_MIN_VOICES, Ptr, SUB_BLOCK, TimedEvent,
+    DenormalGuard, Engine, EngineConfig, Event, Ptr, SUB_BLOCK, TimedEvent,
 };
 use crate::modal::WireScratch;
 use crate::params::PianoModel;
+
+// For small active sets the pool wake-up and synchronization cost more
+// than rendering the wires on the source thread. Keep helpers for dense runs.
+const PARALLEL_MIN_VOICES: usize = 24;
 
 pub struct WireSource {
     engine: Engine,
@@ -13,6 +17,7 @@ pub struct WireSource {
     scratch: Vec<WireScratch>,
     frames: usize,
     parallel_launch: bool,
+    rendered: [bool; 88],
 }
 
 impl WireSource {
@@ -90,6 +95,7 @@ impl WireSource {
             front: vec![vec![[0.0; 3]; max_block]; 88],
             frames: 0,
             parallel_launch: workers > 1,
+            rendered: [false; 88],
         })
     }
 
@@ -109,6 +115,7 @@ impl WireSource {
             )));
         let _denormals = DenormalGuard::new();
         self.frames = frames;
+        self.rendered.fill(false);
         for key in self.bridge.iter_mut().chain(&mut self.front) {
             key[..frames].fill([0.0; 3]);
         }
@@ -182,6 +189,9 @@ impl WireSource {
                 .as_mut()
                 .filter(|_| self.engine.busy.len() >= PARALLEL_MIN_VOICES)
             {
+                for &i in &self.engine.busy {
+                    self.rendered[(self.engine.voices[i].note - 21) as usize] = true;
+                }
                 let table = &self.engine.inst.table;
                 let busy = &self.engine.busy;
                 let jobs = &self.engine.wire_jobs;
@@ -225,6 +235,7 @@ impl WireSource {
             .filter(|(_, voice)| voice.active)
         {
             let index = (voice.note - 21) as usize;
+            self.rendered[index] = true;
             let model = self.engine.inst.table.get(voice.note);
             if let Some((vh, os, shift, soft, mute, core)) = self.engine.wire_jobs[idx].take() {
                 voice.strike_with_core(model, vh, os, shift, soft, mute, core);
@@ -236,6 +247,11 @@ impl WireSource {
                 &mut self.front[index][from..to],
             );
         }
+    }
+
+    /// True if any sub-block rendered this note, including a final release.
+    pub fn rendered(&self, key: u8) -> bool {
+        self.rendered[(key - 21) as usize]
     }
 
     /// Bridge force in newtons, indexed [frame][wire slot], for MIDI key

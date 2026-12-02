@@ -22,6 +22,10 @@ class Instrument {
     // One host thread. 1 = success, 0 = backpressure / pending, -1 = error.
     int submit(const Cmd *, int);
     int read(double *, Timing * = nullptr);
+    // Live adapter supplies the absolute block clock across silent gaps
+    // and applies its own sample-accurate output mute.
+    int submitAt(const Cmd *, int, long block);
+    int readRaw(double *);
     long written() const;
     long consumed() const;
 
