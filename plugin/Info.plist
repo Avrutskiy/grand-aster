@@ -7,7 +7,7 @@
  <key>CFBundleExecutable</key><string>GrandAster</string>
  <key>CFBundlePackageType</key><string>BNDL</string>
  <key>CFBundleShortVersionString</key><string>0.1.0</string>
- <key>CFBundleVersion</key><string>256</string>
+ <key>CFBundleVersion</key><string>257</string>
  <key>AudioComponents</key><array><dict>
   <key>name</key><string>Avrutskiy: Grand Aster</string>
   <key>description</key><string>Grand Aster piano</string>
@@ -15,7 +15,7 @@
   <key>subtype</key><string>GAst</string>
   <key>manufacturer</key><string>Avrt</string>
   <key>factoryFunction</key><string>GrandAsterFactory</string>
-  <key>version</key><integer>256</integer>
+  <key>version</key><integer>257</integer>
   <key>sandboxSafe</key><true/>
  </dict></array>
 </dict>

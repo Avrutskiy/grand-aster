@@ -41,17 +41,25 @@ pub unsafe extern "C" fn wire_create(
             }
             ports.push(((id / 8) as u8, (id % 8 / 2) as usize, id % 2 == 1));
         }
-        let Ok(model) = toml::from_str(include_str!("../model/276a.toml")) else {
-            return fail;
-        };
-        let Ok(source) = WireSource::with_workers(model, 128, workers, live) else {
-            return fail;
-        };
-        Box::into_raw(Box::new(Session {
-            source,
-            events: Vec::with_capacity(256),
-            ports,
-        }))
+        // Sandboxed AU hosts can initialize on a 512 KiB dispatch stack.
+        // Construct and box the large modal state on a temporary thread so
+        // only the owning pointer crosses back to the host.
+        let loader = std::thread::Builder::new()
+            .name("Grand Aster loader".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let model = toml::from_str(include_str!("../model/276a.toml")).ok()?;
+                let source = WireSource::with_workers(model, 128, workers, live).ok()?;
+                Some(Box::new(Session {
+                    source,
+                    events: Vec::with_capacity(256),
+                    ports,
+                }))
+            });
+        match loader.ok().and_then(|thread| thread.join().ok()).flatten() {
+            Some(session) => Box::into_raw(session),
+            None => fail,
+        }
     })
     .unwrap_or(std::ptr::null_mut())
 }

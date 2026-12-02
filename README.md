@@ -35,12 +35,12 @@ The first build downloads the Rust dependencies listed in the lockfile. The buil
 Quit the host, then copy `build/GrandAster.component` to `~/Library/Audio/Plug-Ins/Components/`. Replace any older copy of Grand Aster. Reopen the host after macOS registers the component. To verify the installed version, run the following command.
 
 ```sh
-auval -v aumu GAst Avrt
+auval -v aumu GAst Avrt -oop
 ```
 
 ## Checks and scope
 
-The test host loads the built component directly and checks MIDI, gain recall, panic, latency and rendering with changing buffer sizes at 44.1, 48 and 96 kHz. Run `./tests/run.sh --timing` for a silent, paced 64-key test. It reports callback overruns and missed deadlines, including late wakes of the test host.
+The test host initializes the built component on a 256 KiB thread stack and checks MIDI, gain recall, panic, latency and rendering with changing buffer sizes at 44.1, 48 and 96 kHz. Run `./tests/run.sh --timing` for a silent, paced 64-key test. It reports callback overruns and missed deadlines, including late wakes of the test host.
 
 The instrument uses several worker threads per instance. Timing depends on the host, buffer size, other tracks and available CPU time. Half-pedaling and soft-pedal controls are outside the scope of v0.1.
 
