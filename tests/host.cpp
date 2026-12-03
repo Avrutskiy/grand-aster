@@ -283,7 +283,7 @@ int main(int argc, char **argv) {
     require(factory, "factory");
     // Temporary registration in this test process. No installation or device required.
     AudioComponentDescription desc{'aumu', 'GAtS', 'Avrt', 0, 0};
-    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 259, factory);
+    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 260, factory);
     require(component, "register");
     if (argc == 9 && std::string(argv[2]) == "--score") {
         const std::string mode(argv[7]);

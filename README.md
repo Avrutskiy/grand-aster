@@ -2,7 +2,7 @@
 
 Grand Aster is a physically modeled stereo grand piano. Each MIDI strike sets the strings and resonating body in motion. Version 0.1 includes one voicing, with a single output gain control.
 
-[Beta downloads and recordings](https://github.com/Avrutskiy/grand-aster/releases) · [How the piano works](HOW_IT_WORKS.md) · [RC5 release notes](docs/RELEASE_RC5.md) · [Demo credits](DEMOS.md)
+[Beta downloads and recordings](https://github.com/Avrutskiy/grand-aster/releases) · [How the piano works](HOW_IT_WORKS.md) · [RC6 release notes](docs/RELEASE_RC6.md) · [Demo credits](DEMOS.md)
 
 ## Install the beta
 
@@ -16,10 +16,10 @@ Quit your audio applications before installing. On Mac, open the disk image and 
 On Windows, extract the download to an empty folder. From that folder in PowerShell run the following command.
 
 ```powershell
-tar -xf "$HOME\Downloads\Grand-Aster-0.1.0-rc.5-Windows-x64-VST3-preview.tar.gz"
+tar -xf "$HOME\Downloads\Grand-Aster-0.1.0-rc.6-Windows-x64-VST3-preview.tar.gz"
 ```
 
-Copy the entire `GrandAster.vst3` folder to `%LOCALAPPDATA%\Programs\Common\VST3`. Create the folder if needed. The Windows build is unsigned and experimental. It can miss audio deadlines on an Intel i7-9750H. Use offline rendering if live playback breaks up. The instrument uses the CPU and needs no GPU.
+Copy the entire `GrandAster.vst3` folder to `%LOCALAPPDATA%\Programs\Common\VST3`. Create the folder if needed. The Windows preview is unsigned. On an Intel i7-9750H the corrected RC6 rendered a 142-second score faster than real time. Paced playback occasionally missed a deadline. Use offline export if playback breaks up. The instrument uses the CPU and needs no GPU.
 
 Reopen the host and rescan plugins if needed. In REAPER, insert **VST3i Grand Aster** or **AUi Grand Aster** on a track. Drop in a MIDI file, or arm the track, enable input monitoring and select your keyboard.
 

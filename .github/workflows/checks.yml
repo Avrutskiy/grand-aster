@@ -11,6 +11,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
+      - run: shasum -a 256 -c tests/mac-rc6-source.sha256
       - run: ./vst3/build.sh
       - run: ./tests/run.sh
       - run: ./tests/run.sh --sleep

@@ -1,5 +1,7 @@
 # CPU design for a real-time instrument
 
+RC6 builds the tuned Windows sources under `build/windows-source/`. The [Windows source differences](../vst3/windows/qualified-source.patch) include the worker placement, host lookahead, tiled mechanics, damper inverse and force conversion used for the Windows timings below. The Mac build uses the source paths linked in the text.
+
 Grand Aster’s receiver advances 1,408 modes every sample. When the E4 damper is clear of the strings, 22 groups of 64 modes can each advance through a sequence of samples while their loss coefficients remain in cache. When the felt touches, all groups contribute to the force on one moving head. The head changes the very next state. This distinction determines which work can move across time while preserving the sound.
 
 ## Follow one sound-producing block

@@ -1,0 +1,2508 @@
+--- a/native/convolve.hpp
++++ b/native/convolve.hpp
+@@ -6,75 +6,130 @@
+ #include <memory>
+ #ifdef _WIN32
+ #include <immintrin.h>
+-#else
+-#include <cstdint>
+-#include <span>
+ #endif
+ namespace poly {
+ using Vec = std::vector<double>;
+ constexpr int B = 128, N = 1408, H = 64, NM = N * H;
+ using Real = float;
+ #ifdef _WIN32
+-using FFT = std::unique_ptr<RealFFT>;
++// The same packed real FFT as RealFFT, with a fused zero-padded
++// eight-point first pass. Samples from each quarter are read in order.
++struct CorrFFT : RealFFT {
++    using RealFFT::RealFFT;
++    std::vector<float> wrapped = std::vector<float>(length);
++
++    static __m256 reverse8(__m256 x) {
++        return _mm256_permutevar8x32_ps(x, _mm256_setr_epi32(7,6,5,4,3,2,1,0));
++    }
++
++    void forward(const float *time, float *spectrum) {
++        const int n = length;
++        float *r = re.data(), *i = im.data();
++        const auto cr = _mm_loadu_ps(cosine.data() + 4);
++        const auto ci = _mm_loadu_ps(sine.data() + 4);
++        // Four samples of a time sequence whose upper half is exactly zero.
++        // Quarter-wave rotations are permutations and sign changes.
++        auto four = [&](const float *s, __m128 &a, __m128 &b) {
++            const float x = s[n/2], y = s[n/2+1];
++            a = _mm_add_ps(_mm_set1_ps(s[0]), _mm_setr_ps(x,y,-x,-y));
++            b = _mm_add_ps(_mm_set1_ps(s[1]), _mm_setr_ps(y,-x,-y,x));
++        };
++        for (int t = 0; t < n/8; ++t) {
++            __m128 ar,ai,br,bi;
++            four(time + 2*t, ar, ai);
++            four(time + 2*t + n/4, br, bi);
++            auto xr = _mm_fmsub_ps(br,cr,_mm_mul_ps(bi,ci));
++            auto xi = _mm_fmadd_ps(bi,cr,_mm_mul_ps(br,ci));
++            int j = reversed[t];
++            _mm_storeu_ps(r+j, _mm_add_ps(ar,xr));
++            _mm_storeu_ps(r+j+4, _mm_sub_ps(ar,xr));
++            _mm_storeu_ps(i+j, _mm_add_ps(ai,xi));
++            _mm_storeu_ps(i+j+4, _mm_sub_ps(ai,xi));
++        }
++        for (int half=8; half<n; half*=2)
++            for (int start=0; start<n; start+=2*half)
++                for (int j=0; j<half; j+=8) {
++                    const int a=start+j, b=a+half;
++                    auto ar=_mm256_loadu_ps(r+a), ai=_mm256_loadu_ps(i+a);
++                    auto br=_mm256_loadu_ps(r+b), bi=_mm256_loadu_ps(i+b);
++                    auto wr=_mm256_loadu_ps(cosine.data()+half+j);
++                    auto wi=_mm256_loadu_ps(sine.data()+half+j);
++                    auto xr=_mm256_fmsub_ps(br,wr,_mm256_mul_ps(bi,wi));
++                    auto xi=_mm256_fmadd_ps(bi,wr,_mm256_mul_ps(br,wi));
++                    _mm256_storeu_ps(r+a,_mm256_add_ps(ar,xr));
++                    _mm256_storeu_ps(r+b,_mm256_sub_ps(ar,xr));
++                    _mm256_storeu_ps(i+a,_mm256_add_ps(ai,xi));
++                    _mm256_storeu_ps(i+b,_mm256_sub_ps(ai,xi));
++                }
++        auto imag=spectrum+n+1;
++        spectrum[0]=r[0]+i[0];
++        spectrum[n]=r[0]-i[0];
++        imag[0]=imag[n]=0.f;
++        // Compute paired positive frequencies j and n-j together.
++        // The self-paired n/2 is overwritten with its explicit result.
++        auto scale = _mm256_set1_ps(.5f);
++        for(int j=1; j<=n/2; j+=8) {
++            const int k=n-j-7;
++            auto ar=_mm256_loadu_ps(r+j), ai=_mm256_loadu_ps(i+j);
++            auto br=reverse8(_mm256_loadu_ps(r+k)), bi=reverse8(_mm256_loadu_ps(i+k));
++            auto wr=_mm256_loadu_ps(cosine.data()+n+j), wi=_mm256_loadu_ps(sine.data()+n+j);
++            auto sr=_mm256_add_ps(ar,br), si=_mm256_sub_ps(ai,bi);
++            auto dr=_mm256_sub_ps(ar,br), di=_mm256_add_ps(ai,bi);
++            auto xr=_mm256_fmadd_ps(dr,wi,_mm256_mul_ps(di,wr));
++            auto xi=_mm256_fmsub_ps(di,wi,_mm256_mul_ps(dr,wr));
++            _mm256_storeu_ps(spectrum+j,_mm256_mul_ps(scale,_mm256_add_ps(sr,xr)));
++            _mm256_storeu_ps(imag+j,_mm256_mul_ps(scale,_mm256_add_ps(si,xi)));
++            _mm256_storeu_ps(spectrum+k,reverse8(_mm256_mul_ps(scale,_mm256_sub_ps(sr,xr))));
++            _mm256_storeu_ps(imag+k,reverse8(_mm256_mul_ps(scale,_mm256_sub_ps(xi,si))));
++        }
++        spectrum[n/2] = r[n/2];
++        imag[n/2] = -i[n/2];
++    }
++};
++
++using FFT = std::unique_ptr<CorrFFT>;
+ #else
+ using FFT = FFTSetup;
+ using Split = DSPSplitComplex;
+-// vDSP's short FFT uses different arithmetic for different scratch
+-// alignments. Keep each released Mac format's observed address residues
+-// for coefficient setup, forward transforms and inverse transforms.
+-#ifdef ASTER_VST
+-constexpr unsigned shortFftRealOffset = 0, shortFftImagOffset = 176;
+-#else
+-constexpr unsigned shortFftRealOffset = 144, shortFftImagOffset = 144;
+-#endif
+ #endif
+ using Wave = std::vector<Real>;
+-constexpr int correctionHistoryFrames = 16 * B;
+-#ifdef _WIN32
+-constexpr int correctionPortStride = 2 * correctionHistoryFrames;
+-#else
+-constexpr int correctionPortStride = correctionHistoryFrames;
++#ifdef _WIN32
++constexpr int inputStride = 2048;
++#else
++constexpr int inputStride = 4096;
+ #endif
+ struct Tier {
+     int length, parts, delay, ports, step, log, nf;
+     FFT fft;
+-    Wave coeff, history;
+-#ifdef _WIN32
+-    Wave re, im;
+-#else
+-    std::unique_ptr<Real[]> fftScratch;
+-    std::span<Real> re, im;
+-#endif
+-    Wave acc;
+-    std::vector<bool> active;
++    Wave coeff, history, re, im, acc;
++    // Separate bytes permit independent updates to adjacent ports.
++    std::vector<unsigned char> active;
+ #ifdef _WIN32
+     Wave response;
++    std::unique_ptr<CorrFFT> otherFFT;
++    Wave otherSum;
++    std::array<bool, 2> splitPresent{};
+     int responseOffset = -1;
+ #endif
+-    Tier(int l, int k, int d, int p, const double *taps)
++    Tier(int l, int k, int d, int p, const double *taps
++#ifdef _WIN32
++         , bool split = false
++#endif
++    )
+         : length(l), parts(k), delay(d), ports(p), step(l / B), log(std::countr_zero(unsigned(2 * l))),
+-          nf(l + 1), coeff(4 * nf * k * p), history(2 * nf * k * p),
+-#ifdef _WIN32
+-          re(2 * l), im(2 * l),
+-#else
+-          fftScratch(std::make_unique<Real[]>(4 * l + 3 * 256 / sizeof(Real))),
+-#endif
++          nf(l + 1), coeff(4 * nf * k * p), history(2 * nf * k * p), re(2 * l), im(2 * l),
+           acc(4 * nf), active(k * p)
+ #ifdef _WIN32
+           , response(4 * l)
+ #endif
+     {
+ #ifdef _WIN32
+-        fft = std::make_unique<RealFFT>(2 * l);
+-#else
+-        const auto address = reinterpret_cast<std::uintptr_t>(fftScratch.get());
+-        const auto skip = ((-address) & 255u) / sizeof(Real);
+-        const auto n = static_cast<std::size_t>(2 * l);
+-        const auto imOffset = l == 128 ? shortFftImagOffset / sizeof(Real) : 0;
+-        Real *start = fftScratch.get() + skip;
+-        const auto reOffset = l == 128 ? shortFftRealOffset / sizeof(Real) : 0;
+-        re = {start + reOffset, n};
+-        im = {start + n + 256 / sizeof(Real) + imOffset, n};
++        fft = std::make_unique<CorrFFT>(2 * l);
++        if (split) {
++            otherFFT = std::make_unique<CorrFFT>(2 * l);
++            otherSum.resize(4 * nf);
++        }
++#else
+         fft = vDSP_create_fftsetup(log, kFFTRadix2);
+ #endif
+         if (!fft)
+@@ -102,35 +157,54 @@
+         std::copy_n(im.data(), nf, out + nf);
+ #endif
+     }
+-    // Each wire retains the most recent 2048 force frames.
++    // Input is a duplicated 2048-frame circular history, contiguous per wire.
+     void process(int64_t block, const Wave &in, const std::vector<unsigned> &recent
+-#ifndef _WIN32
++#ifdef _WIN32
++                 , int splitAt = -1, int side = 0
++#else
+                  , Vec &sum
+ #endif
+     ) {
+         int phase = block % step, slot = (block / step) % parts;
+         int lo = ports * phase / step, hi = ports * (phase + 1) / step;
+-        std::fill(acc.begin(), acc.end(), 0.);
++#ifdef _WIN32
++        if (splitAt >= 0) {
++            if (side)
++                lo = splitAt;
++            else
++                hi = splitAt;
++        }
++        auto &spectrum = side ? otherSum : acc;
++        auto &transform = side ? otherFFT : fft;
++#else
++        auto &spectrum = acc;
++        auto &time = re;
++#endif
++        std::fill(spectrum.begin(), spectrum.end(), 0.);
+         bool nonzero = false;
+         for (int j = lo; j < hi; j++) {
++            #ifndef _WIN32
++            const Real *x = in.data() + 4096 * j + 2048 + (block % 16 + 1) * B - length;
++#endif
+             int id = j * parts + slot;
+             active[id] = (recent[j] & ((1u << step) - 1)) != 0;
+             if (active[id]) {
++#ifdef _WIN32
+                 const int start = int(block % 16 + 1) * B - length;
+-                const Real *wire = in.data() + correctionPortStride * j;
+-#ifdef _WIN32
+-                std::copy_n(wire + correctionHistoryFrames + start, length, re.data());
+-#else
+-                // Assemble precisely the original FFT input in its existing
+-                // scratch array. Only a window crossing the ring end splits.
++                const Real *input = in.data() + inputStride * j;
+                 if (start >= 0) {
+-                    std::copy_n(wire + start, length, re.data());
++                    input += start;
+                 } else {
+-                    std::copy_n(wire + correctionHistoryFrames + start, -start, re.data());
+-                    std::copy_n(wire, length + start, re.data() - start);
+-                }
+-#endif
++                    auto &wrap = transform->wrapped;
++                    std::copy_n(input + inputStride + start, -start, wrap.data());
++                    std::copy_n(input, length + start, wrap.data() - start);
++                    input = wrap.data();
++                }
++                transform->forward(input, history.data() + id * 2 * nf);
++#else
++                std::copy_n(x, length, time.data());
+                 forward(history.data() + id * 2 * nf);
++#endif
+             }
+             for (int i = 0; i < parts; i++) {
+                 int idx = j * parts + (slot - i + parts) % parts;
+@@ -138,22 +212,30 @@
+                     continue;
+                 nonzero = true;
+                 auto f = history.data() + idx * 2 * nf;
++                int base = 0;
++#ifdef _WIN32
++                // Share each history load across left and right. Keep each
++                // bin's reduction in original port/partition order.
++                const auto taps = coeff.data() + (j * parts + i) * 4 * nf;
++                for (; base + 8 <= nf; base += 8) {
++                    const auto fr = _mm256_loadu_ps(f + base);
++                    const auto fi = _mm256_loadu_ps(f + base + nf);
++                    for (int c = 0; c < 2; ++c) {
++                        const auto h = taps + base + c * 2 * nf;
++                        const auto y = spectrum.data() + base + c * 2 * nf;
++                        const auto hr = _mm256_loadu_ps(h);
++                        const auto hi = _mm256_loadu_ps(h + nf);
++                        const auto real = _mm256_fmsub_ps(fr,hr,_mm256_mul_ps(fi,hi));
++                        const auto imag = _mm256_fmadd_ps(fr,hi,_mm256_mul_ps(fi,hr));
++                        _mm256_storeu_ps(y, _mm256_add_ps(_mm256_loadu_ps(y), real));
++                        _mm256_storeu_ps(y + nf, _mm256_add_ps(_mm256_loadu_ps(y + nf), imag));
++                    }
++                }
++#endif
+                 for (int c = 0; c < 2; c++) {
+                     auto h = coeff.data() + ((j * parts + i) * 2 + c) * 2 * nf;
+-                    auto y = acc.data() + c * 2 * nf;
+-                    int b = 0;
+-#ifdef _WIN32
+-                    for (; b + 8 <= nf; b += 8) {
+-                        const auto fr = _mm256_loadu_ps(f + b);
+-                        const auto fi = _mm256_loadu_ps(f + b + nf);
+-                        const auto hr = _mm256_loadu_ps(h + b);
+-                        const auto hi = _mm256_loadu_ps(h + b + nf);
+-                        const auto real = _mm256_sub_ps(_mm256_mul_ps(fr, hr), _mm256_mul_ps(fi, hi));
+-                        const auto imag = _mm256_add_ps(_mm256_mul_ps(fr, hi), _mm256_mul_ps(fi, hr));
+-                        _mm256_storeu_ps(y + b, _mm256_add_ps(_mm256_loadu_ps(y + b), real));
+-                        _mm256_storeu_ps(y + b + nf, _mm256_add_ps(_mm256_loadu_ps(y + b + nf), imag));
+-                    }
+-#endif
++                    auto y = spectrum.data() + c * 2 * nf;
++                    int b = base;
+                     for (; b < nf; b++) {
+                         y[b] += f[b] * h[b] - f[b + nf] * h[b + nf];
+                         y[b + nf] += f[b] * h[b + nf] + f[b + nf] * h[b];
+@@ -161,24 +243,18 @@
+                 }
+             }
+         }
+-        if (!nonzero) {
+-#ifdef _WIN32
+-            responseOffset = -1;
+-#endif
++#ifdef _WIN32
++        if (splitAt >= 0) {
++            splitPresent[side] = nonzero;
+             return;
+         }
+-        // Future contribution begins at or after the current block.
+-        int offset = (block * B + B - length + delay) % 8192;
+-#ifdef _WIN32
+-        responseOffset = offset;
+-#endif
++        publish(block, nonzero);
++#else
++        if (!nonzero)
++            return;
++        const int offset = (block * B + B - length + delay) % 8192;
+         for (int c = 0; c < 2; c++) {
+             auto y = acc.data() + 2 * c * nf;
+-#ifdef _WIN32
+-            fft->inverse(y, re.data());
+-            for (int b = 0; b < 2 * length; b++)
+-                response[2 * b + c] = re[b] / (2 * length);
+-#else
+             std::copy_n(y, nf, re.data());
+             std::copy_n(y + nf, nf, im.data());
+             for (int b = 1; b < length; b++) {
+@@ -189,9 +265,52 @@
+             vDSP_fft_zip(fft, &z, 1, log, FFT_INVERSE);
+             for (int b = 0; b < 2 * length; b++)
+                 sum[2 * ((offset + b) % 8192) + c] += re[b] / (2 * length);
+-#endif
+-        }
+-    }
++        }
++#endif
++    }
++#ifdef _WIN32
++    int cut(int64_t block, const std::vector<unsigned> &recent) const {
++        const int phase = block % step, slot = (block / step) % parts;
++        const int lo = ports * phase / step, hi = ports * (phase + 1) / step;
++        const auto mask = (1u << step) - 1;
++        auto jobs = [&](int j) {
++            int work = (recent[j] & mask) ? 2 : 0;
++            for (int i = 1; i < parts; ++i)
++                work += active[j * parts + (slot - i + parts) % parts];
++            return work;
++        };
++        int total = 0;
++        for (int j = lo; j < hi; ++j)
++            total += jobs(j);
++        int prefix = 0;
++        int split = lo;
++        while (split < hi && prefix * 3 < total)
++            prefix += jobs(split++);
++        return split;
++    }
++    void publishSplit(int64_t block) {
++        if (splitPresent[1]) {
++            if (splitPresent[0])
++                for (size_t j = 0; j < acc.size(); ++j)
++                    acc[j] += otherSum[j];
++            else
++                std::copy(otherSum.begin(), otherSum.end(), acc.begin());
++        }
++        publish(block, splitPresent[0] || splitPresent[1]);
++    }
++    void publish(int64_t block, bool nonzero) {
++        if (!nonzero) {
++            responseOffset = -1;
++            return;
++        }
++        responseOffset = (block * B + B - length + delay) % 8192;
++        for (int c = 0; c < 2; ++c) {
++            fft->inverse(acc.data() + 2 * c * nf, re.data());
++            for (int b = 0; b < 2 * length; ++b)
++                response[2 * b + c] = re[b] / (2 * length);
++        }
++    }
++#endif
+ #ifdef _WIN32
+     void overlapAdd(Vec &sum) const {
+         if (responseOffset < 0)
+@@ -212,8 +331,12 @@
+     Vec sum;
+     Tier first, middle, last;
+     Filter(int ports, const double *taps)
+-        : p(ports), in(ports * correctionPortStride), recent(ports), sum(8192 * 2), first(128, 4, 0, p, taps),
+-          middle(512, 3, 512, p, taps), last(2048, 2, 2048, p, taps) {}
++        : p(ports), in(ports * inputStride), recent(ports), sum(8192 * 2), first(128, 4, 0, p, taps),
++          middle(512, 3, 512, p, taps
++#ifdef _WIN32
++                 , true
++#endif
++          ), last(2048, 2, 2048, p, taps) {}
+     void clear() {
+         std::fill(recent.begin(), recent.end(), 0u);
+         std::fill(in.begin(), in.end(), 0);
+@@ -223,13 +346,69 @@
+             std::fill(tier->acc.begin(), tier->acc.end(), 0);
+         }
+     }
++#ifdef _WIN32
++    // Transpose eight neighboring input ports a time tile at a time. Stable
++    // silent ports retain their zero history, including their sign bits.
++    void writeInput(int64_t block, const float *force, const unsigned *nonzero) {
++        const int offset = int(block % 16) * B;
++        int port = 0;
++        for (; port+8<=p; port+=8) {
++            unsigned activeMask = 0;
++            for(int j=0;j<8;++j){
++                const int id=port+j;
++                const bool dirty=(recent[id] & (1u<<15))!=0;
++                recent[id]=(recent[id]<<1)|nonzero[id];
++                activeMask |= nonzero[id] << j;
++                if(dirty && !nonzero[id])
++                    std::fill_n(in.data()+id*inputStride+offset,B,0.f);
++            }
++            if(!activeMask) continue;
++            const auto *tile=force+port;
++            auto *out=in.data()+port*inputStride+offset;
++            for(int t=0;t<B;t+=8){
++                __m256 pairs[8],quads[8];
++                for(int pair=0;pair<4;++pair){
++                    const auto a=_mm256_loadu_ps(tile+(t+pair*2)*p);
++                    const auto b=_mm256_loadu_ps(tile+(t+pair*2+1)*p);
++                    pairs[2*pair]=_mm256_unpacklo_ps(a,b);
++                    pairs[2*pair+1]=_mm256_unpackhi_ps(a,b);
++                }
++                for(int half=0;half<2;++half){
++                    const int j=half*4;
++                    quads[j]=_mm256_shuffle_ps(pairs[j],pairs[j+2],0x44);
++                    quads[j+1]=_mm256_shuffle_ps(pairs[j],pairs[j+2],0xee);
++                    quads[j+2]=_mm256_shuffle_ps(pairs[j+1],pairs[j+3],0x44);
++                    quads[j+3]=_mm256_shuffle_ps(pairs[j+1],pairs[j+3],0xee);
++                }
++                for(int j=0;j<4;++j){
++                    if(activeMask & (1u<<j))
++                        _mm256_storeu_ps(out+j*inputStride+t,_mm256_permute2f128_ps(quads[j],quads[j+4],0x20));
++                    if(activeMask & (1u<<(j+4)))
++                        _mm256_storeu_ps(out+(j+4)*inputStride+t,_mm256_permute2f128_ps(quads[j],quads[j+4],0x31));
++                }
++            }
++        }
++        for(;port<p;++port){
++            auto *out=in.data()+port*inputStride+offset;
++            const bool dirty=(recent[port] & (1u<<15))!=0;
++            recent[port]=(recent[port]<<1)|nonzero[port];
++            if(nonzero[port])
++                for(int t=0;t<B;++t) out[t]=force[t*p+port];
++            else if(dirty)
++                std::fill_n(out,B,0.f);
++        }
++    }
++#endif
+     void step(int64_t i, const float *force, const unsigned *nonzero, double *out
+ #ifdef _WIN32
+               , BlockWorker &worker
+ #endif
+     ) {
++#ifdef _WIN32
++        writeInput(i,force,nonzero);
++#else
+         for (int j = 0; j < p; j++) {
+-            auto x = in.data() + correctionPortStride * j + i % 16 * B;
++            auto x = in.data() + 4096 * j + i % 16 * B;
+             // Bit 15 describes the old contents of this circular slot.
+             bool dirty = (recent[j] & (1u << 15)) != 0;
+             recent[j] = (recent[j] << 1) | nonzero[j];
+@@ -241,15 +420,19 @@
+             } else {
+                 continue;
+             }
+-#ifdef _WIN32
+-            std::copy_n(x, B, x + correctionHistoryFrames);
+-#endif
+-        }
+-#ifdef _WIN32
++            std::copy_n(x, B, x + 2048);
++        }
++#endif
++#ifdef _WIN32
++        const int cut = middle.cut(i, recent);
+         worker.run([&] {
+-            middle.process(i, in, recent);
++            middle.process(i, in, recent, cut, 1);
+             last.process(i, in, recent);
+-        }, [&] { first.process(i, in, recent); });
++        }, [&] {
++            first.process(i, in, recent);
++            middle.process(i, in, recent, cut, 0);
++        });
++        middle.publishSplit(i);
+         for (auto tier : {&first, &middle, &last})
+             tier->overlapAdd(sum);
+ #else
+--- a/native/engine.cpp
++++ b/native/engine.cpp
+@@ -5,6 +5,7 @@
+ #include "win_workers.hpp"
+ #include "win_pickup.hpp"
+ #include "win_projection.hpp"
++#include "forceblock.hpp"
+ #else
+ #include "priority.hpp"
+ #include <CommonCrypto/CommonDigest.h>
+@@ -19,10 +20,6 @@
+ #include <thread>
+ #include <cstring>
+ #include <stdexcept>
+-#if defined(__APPLE__) && defined(PERIODIC)
+-#define ASTER_MAC_PERIODIC_WORKERS
+-#include <optional>
+-#endif
+ namespace poly {
+ using Clock = std::chrono::steady_clock;
+ using Time = Clock::time_point;
+@@ -40,9 +37,9 @@
+ constexpr int shift = 32;
+ struct Slot {
+ #ifdef _WIN32
++    std::vector<float> modal = std::vector<float>(B*N);
++    bool driveIsFloat = false;
+     std::atomic<int> finishedOutputs{0};
+-#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+-    bool ordinaryWorkers = false;
+ #endif
+     int64_t clock = 0;
+     Cmd cmds[256];
+@@ -70,8 +67,8 @@
+     Music inverse;
+ #ifdef _WIN32
+     BlockWorker worker;
+-#endif
+     static constexpr int lossSize = N / H * triangleSize;
++#endif
+     Vec matrix, all;
+     double l[66]{}, old[66]{};
+     bool held[128]{}, pedal = false, headUp[3]{true, true, true};
+@@ -81,9 +78,10 @@
+     Controls(Config cfg, bool live)
+         : c(cfg), inverse(c.heads, N)
+ #ifdef _WIN32
+-          , worker(live)
+-#endif
+-          , matrix(lossSize), all(lossSize)
++          , worker(live,place19::controlHelper), matrix(lossSize), all(lossSize)
++#else
++          , matrix(NM), all(NM)
++#endif
+     {
+ #ifndef _WIN32
+         (void)live;
+@@ -92,8 +90,13 @@
+         for (auto &x : base)
+             x = upper;
+         for (int j = 0; j < 66; ++j)
++#ifdef _WIN32
+             for (int a = 0; a < lossSize; ++a)
+                 all[a] += c.loss[j * lossSize + a];
++#else
++            for (int a = 0; a < NM; ++a)
++                all[a] += c.loss[j * NM + a];
++#endif
+     }
+     void refresh(Slot &dst, int pos, bool initial) {
+         double val[66];
+@@ -116,25 +119,54 @@
+                 common = x;
+             votes += x == common ? 1 : -1;
+         }
++#ifdef _WIN32
++        // A tile of 16 coefficients fits in registers across the weighted
++        // sum. Keep each key's addition in the original order.
++        const double *maps[66];
++        double weight[66];
++        int used=0;
++        for (int j=0;j<66;++j) {
++            if (val[j] != common) {
++                maps[used]=c.loss+j*lossSize;
++                weight[used++]=val[j]-common;
++            }
++        }
+         auto factor = [&](int from, int to) {
+-            const int begin = from / H * triangleSize, end = to / H * triangleSize;
+-            for (int i = begin; i < end; ++i)
+-                matrix[i] = c.rest[i] + common * all[i];
+-            for (int j = 0; j < 66; ++j) {
+-                if (val[j] == common)
+-                    continue;
+-                auto z = c.loss + j * lossSize;
+-                const double a = val[j] - common;
+-                for (int i = begin; i < end; ++i)
++            const auto common4=_mm256_set1_pd(common);
++            static_assert(triangleSize % 16 == 0);
++            for (int b=from;b<to;b+=H) {
++                const int begin=b/H*triangleSize, end=begin+triangleSize;
++                for(int i=begin;i<end;i+=16) {
++                    __m256d v[4];
++                    for(int t=0;t<4;++t) {
++                        auto init=_mm256_loadu_pd(c.rest+i+4*t);
++                        v[t]=_mm256_fmadd_pd(common4,_mm256_loadu_pd(all.data()+i+4*t),init);
++                    }
++                    for(int j=0;j<used;++j) {
++                        const auto a=_mm256_set1_pd(weight[j]);
++                        const auto z=maps[j]+i;
++                        for(int t=0;t<4;++t)
++                            v[t]=_mm256_fmadd_pd(a,_mm256_loadu_pd(z+4*t),v[t]);
++                    }
++                    for(int t=0;t<4;++t) _mm256_storeu_pd(matrix.data()+i+4*t,v[t]);
++                }
++                if (inverse.refresh(matrix.data(),b,b+H))
++                    throw std::runtime_error("loss");
++            }
++        };
++        worker.run([&] { factor(N / 2, N); }, [&] { factor(0, N / 2); });
++#else
++        for (int i = 0; i < NM; ++i)
++            matrix[i] = c.rest[i] + common * all[i];
++        for (int j = 0; j < 66; ++j)
++            if (val[j] != common) {
++                auto z = c.loss + j * NM;
++                double a = val[j] - common;
++                for (int i = 0; i < NM; ++i)
+                     matrix[i] += a * z[i];
+             }
+-            if (inverse.refreshPacked(matrix.data(), from, to))
+-                throw std::runtime_error("loss");
+-        };
+-#ifdef _WIN32
+-        worker.run([&] { factor(N / 2, N); }, [&] { factor(0, N / 2); });
+-#else
+-        factor(0, N);
++        if (inverse.refresh(matrix.data()))
++            throw std::runtime_error("loss");
+ #endif
+         dst.delta.swap(inverse.delta);
+         dst.change = pos;
+@@ -210,6 +242,9 @@
+     // The live ring has spare capacity for the four-block Mac adapter.
+     std::vector<Slot> slots;
+     Controls control;
++#ifdef _WIN32
++    dispatch_semaphore_t sourceReady = dispatch_semaphore_create(0);
++#endif
+     Music mech;
+     Filter filter;
+     std::vector<float> window;
+@@ -223,9 +258,6 @@
+     DriveProjection driveProjection{c.p, N, c.drive};
+     std::vector<ForceRow> forceRows;
+     std::vector<int> projectionPanels;
+-#elif defined(__APPLE__) && defined(__aarch64__)
+-    static constexpr int forceBandRows = 32;
+-    std::vector<std::array<int, 2>> forceBands;
+ #endif
+     std::vector<float> drive32, mic32, project32, acc32, radiate32;
+     // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
+@@ -245,27 +277,6 @@
+                           out.data());
+             folded.insert(folded.end(), out.begin(), out.end());
+         }
+-#if defined(__APPLE__) && defined(__aarch64__)
+-        if (c.p == 472) {
+-            static_assert(B % forceBandRows == 0);
+-            for (size_t start = 0; start < folded.size(); start += forceBandRows * span) {
+-                int first = span, end = 0;
+-                for (int r = 0; r < forceBandRows; ++r) {
+-                    const float *row = folded.data() + start + r * span;
+-                    int lo = 0, hi = span;
+-                    while (lo < hi && row[lo] == 0.f)
+-                        ++lo;
+-                    if (lo == hi)
+-                        continue;
+-                    while (row[hi - 1] == 0.f)
+-                        --hi;
+-                    first = std::min(first, lo);
+-                    end = std::max(end, hi);
+-                }
+-                forceBands.push_back({std::min(first, end), end});
+-            }
+-        }
+-#endif
+     }
+     std::thread workers[stages];
+     dispatch_semaphore_t work[stages], lossReady;
+@@ -277,11 +288,11 @@
+ #endif
+     int64_t nextIn = 0, nextOut = 0;
+     Pipeline(Config cfg, void *src, Generate gen, bool realtime)
+-        : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c, live),
++        : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? (threads == 6 ? 16 : 8) : ring), control(c, live),
+           mech(c.heads, N), filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
+           overlap((B + c.off + c.len) * 2)
+ #ifdef _WIN32
+-          , correctionWorker(live), projectionWorker(live)
++          , correctionWorker(live,place19::correctionHelper), projectionWorker(live,place19::projectionHelper)
+ #endif
+     {
+         cached.reserve(c.p);
+@@ -321,6 +332,9 @@
+             for (auto w : work)
+                 if (!w)
+                     throw std::bad_alloc();
++#ifdef _WIN32
++            if(!sourceReady) throw std::bad_alloc();
++#endif
+             if (!lossReady)
+                 throw std::bad_alloc();
+             for (int j = 0; j < threads; ++j)
+@@ -336,6 +350,9 @@
+         for (auto &w : work)
+             if (w)
+                 dispatch_semaphore_signal(w);
++#ifdef _WIN32
++        if (sourceReady) dispatch_semaphore_signal(sourceReady);
++#endif
+         if (lossReady)
+             dispatch_semaphore_signal(lossReady);
+         for (auto &t : workers)
+@@ -344,12 +361,29 @@
+         for (auto w : work)
+             if (w)
+                 dispatch_release(w);
++#ifdef _WIN32
++        if(sourceReady) dispatch_release(sourceReady);
++#endif
+         if (lossReady)
+             dispatch_release(lossReady);
+     }
+     Slot &at(int64_t i) { return slots[i % slots.size()]; }
+-    void convert(int64_t i, Slot &x) {
++    void convertForces(int64_t i, Slot &x) {
+         int p = c.p;
++#ifdef _WIN32
++        if (!forceRows.empty() && p%8==0) {
++            static_assert(B==128 && shift==32 && span==192);
++            const int64_t phase = i ? 1 + (i - 1) % 45 : 0;
++            auto part = [&](int begin,int end) {
++                convertPortRange(forceRows.data()+phase*B,folded.data()+phase*B*span,
++                    window.data(),x.raw.data(),p,begin,end,i?0:shift,x.force.data(),x.nonzero.data());
++            };
++            const int cut=((p/2+31)/64)*64;
++            control.worker.run([&]{part(cut,p);},[&]{part(0,cut);});
++            std::copy_n(x.raw.data()+64*p,64*p,window.data());
++        } else
++#endif
++        {
+         std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
+         std::copy_n(x.raw.data(), B * p, window.data() + (B + shift) * p);
+         const int64_t phase = i ? 1 + (i - 1) % 45 : 0;
+@@ -359,23 +393,6 @@
+                 const auto row = phase * B + t;
+                 forceRows[row].convert(folded.data() + row * span,
+                                        window.data() + (B - 32) * p, p, x.force.data() + t * p);
+-            }
+-        } else
+-#elif defined(__APPLE__) && defined(__aarch64__)
+-        if (!forceBands.empty()) {
+-            // Keep the original port layout, FIR sample order, and Accelerate
+-            // SGEMM. Each band omits only columns zero in all of its rows.
+-            for (int t = 0; t < B; t += forceBandRows) {
+-                const auto row = phase * B + t;
+-                const auto [first, end] = forceBands[row / forceBandRows];
+-                float *out = x.force.data() + t * p;
+-                if (first == end) {
+-                    std::fill_n(out, forceBandRows * p, 0.f);
+-                    continue;
+-                }
+-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, forceBandRows, p,
+-                            end - first, 1.f, folded.data() + row * span + first, span,
+-                            window.data() + (B - 32 + first) * p, p, 0.f, out, p);
+             }
+         } else
+ #endif
+@@ -392,13 +409,20 @@
+         for (int t = 0; t < B; t++)
+             for (int j = 0; j < p; j++)
+                 x.nonzero[j] |= unsigned(x.force[t * p + j] != 0.f);
+-        // Correction reads only force and nonzero. Its FFTs can run while
+-        // projection builds the modal drive in this same slot.
++        }
++#ifdef _WIN32
+         dispatch_semaphore_signal(work[4]);
++#endif
++    }
++    void project(Slot &x) {
++        const int p = c.p;
+         int count = 0;
+         for (int j = 0; j < p; j++)
+             if (x.nonzero[j])
+                 active[count++] = j;
++#ifdef _WIN32
++        x.driveIsFloat = false;
++#endif
+         if (!count) {
+             std::fill(x.acc.begin(), x.acc.end(), 0.);
+             return;
+@@ -438,21 +462,34 @@
+                     drive = compactDrive.data();
+             }
+ #ifdef _WIN32
+-            auto projectRows = [&](int from) {
+-                if (kc)
+-                    driveProjection.grouped(force + from * width, active.data(), width, depth, kc,
+-                                            B / 2, project32.data() + from * N);
+-                else
++            if (kc)
++                driveProjection.prepare(active.data(), count);
++            if (kc) {
++                // Both workers keep all time rows for their coefficient tiles.
++                constexpr int splitMode = 720;
++                auto projectModes = [&](int first, int end) {
++                    driveProjection.grouped(force, depth, kc, B, project32.data(), first, end);
++                };
++                projectionWorker.run([&] { projectModes(splitMode, N); }, [&] { projectModes(0, splitMode); });
++            } else {
++                auto projectRows = [&](int from) {
+                     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B / 2, N, width, 1.f,
+                                 force + from * width, width, drive, N, 0.f,
+                                 project32.data() + from * N, N);
+-            };
+-            projectionWorker.run([&] { projectRows(B / 2); }, [&] { projectRows(0); });
++                };
++                projectionWorker.run([&] { projectRows(B / 2); }, [&] { projectRows(0); });
++            }
+ #else
+             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, width, 1., force, width,
+                         drive, N, 0., project32.data(), N);
+ #endif
+-            std::copy_n(project32.data(), B * N, x.acc.data());
++#ifdef _WIN32
++            if (c.heads == 1) {
++                x.modal.swap(project32);
++                x.driveIsFloat = true;
++            } else
++#endif
++                std::copy_n(project32.data(), B * N, x.acc.data());
+             return;
+         }
+         for (int j = 0; j < count; j++)
+@@ -465,6 +502,17 @@
+     }
+     void advance(int64_t i, Slot &x) {
+         auto run = [&](int from, int count) {
++#ifdef _WIN32
++            if (count && c.heads == 1) {
++                const auto z = x.lift.data()+2*from;
++                auto output = acc32.data()+N*from;
++                if (x.driveIsFloat)
++                    music19(&mech,count,c.mass,c.k,c.patterns,c.weights,z,x.modal.data()+N*from,output);
++                else
++                    music19(&mech,count,c.mass,c.k,c.patterns,c.weights,z,x.acc.data()+N*from,output);
++                return;
++            }
++#endif
+             if (count)
+                 music_block(&mech, count, c.mass, c.k, c.patterns, c.weights,
+                             x.lift.data() + 2 * c.heads * from, x.acc.data() + N * from);
+@@ -474,15 +522,29 @@
+             t = x.change;
+             if (i)
+                 run(0, t);
++#ifdef _WIN32
++            else if (c.heads == 1) {
++                if (x.driveIsFloat)
++                    std::copy_n(x.modal.data(),t*N,acc32.data());
++                else
++                    std::copy_n(x.acc.data(),t*N,acc32.data());
++            }
++#endif
+             mech.delta.swap(x.delta);
+         }
+         run(t, B - t);
++#ifdef _WIN32
++        if (c.heads == 1)
++            x.modal.swap(acc32);
++#endif
+     }
+     void radiate(Slot &x) {
++#ifdef _WIN32
++        if (c.heads != 1)
++            std::copy_n(x.acc.data(), B * N, x.modal.data());
++        pickup->process(x.modal.data(), overlap.data()+2*c.off);
++#else
+         std::copy_n(x.acc.data(), B * N, acc32.data());
+-#ifdef _WIN32
+-        pickup->process(acc32.data(), overlap.data()+2*c.off);
+-#else
+         int width = 2 * c.len;
+         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, B, width, N, .08f, acc32.data(), N,
+                     mic32.data(), N, 0.f, radiate32.data(), width);
+@@ -505,16 +567,9 @@
+         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+         BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+ #endif
+-#ifdef ASTER_MAC_PERIODIC_WORKERS
+-        std::optional<AudioPolicy> prio;
+-#ifndef ASTER_VST
+-        if (live)
+-            prio.emplace();
+-#endif
+-#else
+         AudioPolicy prio(live);
+-#endif
+-#ifdef _WIN32
++#ifdef _WIN32
++        place19::Placement placement(stage);
+         if (live && stage == 3)
+             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+ #endif
+@@ -525,16 +580,6 @@
+             if (stop)
+                 return;
+             auto &x = at(i);
+-#ifdef ASTER_MAC_PERIODIC_WORKERS
+-            // Queued blocks retain the scheduling policy of their submission.
+-            const bool periodic = live && !x.ordinaryWorkers;
+-            if (periodic != prio.has_value()) {
+-                if (periodic)
+-                    prio.emplace();
+-                else
+-                    prio.reset();
+-            }
+-#endif
+             auto start = Clock::now();
+             try {
+                 switch (stage) {
+@@ -553,11 +598,21 @@
+                         std::memset(control.ramp, 0, sizeof(control.ramp));
+                     }
+                     control.run(x.clock, x);
++#ifdef _WIN32
++                    dispatch_semaphore_wait(sourceReady, DISPATCH_TIME_FOREVER);
++                    if (stop) return;
++                    if (x.reset >= 0)
++                        std::fill(window.begin(), window.end(), 0);
++                    convertForces(x.clock, x);
++#endif
+                     break;
+                 case 2:
++#ifndef _WIN32
+                     if (x.reset >= 0)
+                         std::fill(window.begin(), window.end(), 0);
+-                    convert(x.clock, x);
++                    convertForces(x.clock, x);
++#endif
++                    project(x);
+                     break;
+                 case 3:
+                     if (x.reset >= 0) {
+@@ -597,13 +652,23 @@
+             x.cost[stage] = ms(start, x.finished[stage]);
+             switch (stage) {
+             case 0:
++#ifdef _WIN32
++                dispatch_semaphore_signal(sourceReady);
++#else
+                 dispatch_semaphore_signal(work[2]);
++#endif
+                 break;
+             case 1:
++#ifdef _WIN32
++                dispatch_semaphore_signal(work[2]);
++#endif
+                 dispatch_semaphore_signal(lossReady);
+                 break;
+             case 2:
+                 dispatch_semaphore_signal(work[3]);
++#ifndef _WIN32
++                dispatch_semaphore_signal(work[4]);
++#endif
+                 break;
+             case 3:
+                 dispatch_semaphore_signal(work[5]);
+@@ -634,11 +699,7 @@
+             }
+         }
+     }
+-#if defined(__APPLE__)
+-    int submit(const Cmd *cmds, int count, int64_t clock = -1, [[maybe_unused]] bool ordinaryWorkers = false) {
+-#else
+     int submit(const Cmd *cmds, int count, int64_t clock = -1) {
+-#endif
+         if (stop || count < 0 || count > 256 || (count && !cmds))
+             return -1;
+         int reset = -1;
+@@ -663,8 +724,6 @@
+         auto &x = at(nextIn++);
+ #ifdef _WIN32
+         x.finishedOutputs.store(0);
+-#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+-        x.ordinaryWorkers = ordinaryWorkers;
+ #endif
+         x.clock = clock < 0 ? nextIn - 1 : clock;
+         x.ready.store(false);
+@@ -735,11 +794,7 @@
+             },
+             realtime);
+         for (int j = 0; j < 8; ++j)
+-#if defined(__APPLE__) && defined(ASTER_VST)
+-            warm->submit(nullptr, 0, -1, true);
+-#else
+             warm->submit(nullptr, 0);
+-#endif
+         double out[256];
+         auto deadline = Clock::now() + std::chrono::seconds(10);
+         while (warm->nextOut < 8) {
+@@ -794,11 +849,15 @@
+     // Keep a single shared copy of the consumed triangle after verifying the asset.
+     const double *loadLoss(const char *name, size_t count, const char *expected) {
+         const auto *values = load<double>(name, count, expected);
++#ifdef _WIN32
+         const int groups = int(count / (H * H));
+         auto packed = std::make_shared<Vec>(size_t(groups) * triangleSize);
+         packLossTriangle(values, packed->data(), groups);
+         storage.back() = packed;
+         return packed->data();
++#else
++        return values;
++#endif
+     }
+ #include "bank.inc"
+     explicit Bank(const std::filesystem::path &path) : dir(path) {}
+@@ -820,7 +879,7 @@
+     std::shared_ptr<const Bank> bank;
+     Config config = bank->config;
+     std::unique_ptr<void, decltype(&wire_drop)> source{
+-        wire_create(bank->ids, config.p, 8 - Pipeline::threads, live), wire_drop};
++        wire_create(bank->ids, config.p, Pipeline::threads == 6 ? 3 : 8 - Pipeline::threads, live), wire_drop};
+     std::unique_ptr<Pipeline> pipeline;
+     explicit Impl(const std::filesystem::path &path, bool realtime)
+         : live(realtime), bank(sharedBank(path)) {
+@@ -839,11 +898,6 @@
+ int Instrument::submitAt(const Cmd *e, int n, int64_t block) {
+     return impl->pipeline->submit(e, n, block);
+ }
+-#if defined(__APPLE__)
+-int Instrument::submitAt(const Cmd *e, int n, int64_t block, bool ordinaryWorkers) {
+-    return impl->pipeline->submit(e, n, block, ordinaryWorkers);
+-}
+-#endif
+ int Instrument::readRaw(double *out) { return out ? impl->pipeline->read(out, nullptr, true) : -1; }
+ int64_t Instrument::written() const { return impl->pipeline->nextIn; }
+ int64_t Instrument::consumed() const { return impl->pipeline->nextOut; }
+--- a/native/instrument.hpp
++++ b/native/instrument.hpp
+@@ -25,9 +25,6 @@
+     // Live adapter supplies the absolute block clock across silent gaps
+     // and applies its own sample-accurate output mute.
+     int submitAt(const Cmd *, int, int64_t block);
+-#if defined(__APPLE__)
+-    int submitAt(const Cmd *, int, int64_t block, bool ordinaryWorkers);
+-#endif
+     int readRaw(double *);
+     int64_t written() const;
+     int64_t consumed() const;
+--- a/native/mechanics.hpp
++++ b/native/mechanics.hpp
+@@ -1,3 +1,6 @@
++#ifdef _WIN32
++#include "loss_inverse.hpp"
++#endif
+ #ifdef _WIN32
+ #include "win_math.hpp"
+ #else
+@@ -5,7 +8,6 @@
+ #endif
+ #include <vector>
+ // Moving E4 damper. Upward displacement is positive throughout.
+-#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstddef>
+@@ -44,7 +46,19 @@
+     return {elastic + viscous, viscous * relative_speed, elastic.value * compression.value / 3.};
+ }
+
++#ifdef _WIN32
++// Explicit rounding matches the original MSVC /fp:fast head recurrence.
++inline double fm(double a, double b, double c) {
++    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a),_mm_set_sd(b),_mm_set_sd(c)));
++}
++inline double cf(double depth,double speed,double k,double kv) {
++    if (depth<=0.) return 0.;
++    const double sq=depth*depth;
++    return fm(std::tanh(speed*10.),kv*sq,k*sq);
++}
++#endif
+ constexpr int G = 64;
++#ifdef _WIN32
+ constexpr int triangleSize = G * (G + 1) / 2;
+
+ void packLossTriangle(const double *matrix, double *triangle, int groups) {
+@@ -54,34 +68,72 @@
+             triangle += G - row;
+         }
+ }
++#endif
+ constexpr double h = 1. / 48000;
+ using Vec = std::vector<double>;
+
+ #ifdef _WIN32
+ // Match the MSVC AVX2 row dot: two 8-lane FMA accumulators,
+ // followed by horizontal additions within each 128-bit half.
+-void applyLoss(const float *matrix, const float *rhs, float *term) {
+-    for (int j = 0; j < G; j += 4) {
+-        const auto *row = matrix + j * G;
+-        auto a0 = _mm256_setzero_ps(), b0 = a0, c0 = a0, d0 = a0;
+-        auto a1 = a0, b1 = a0, c1 = a0, d1 = a0;
+-        for (int k = 0; k < G; k += 16) {
+-            const auto v0 = _mm256_loadu_ps(rhs + k);
+-            const auto v1 = _mm256_loadu_ps(rhs + k + 8);
+-            a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + k), a0);
+-            b0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + G + k), b0);
+-            c0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + 2 * G + k), c0);
+-            d0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + 3 * G + k), d0);
+-            a1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + k + 8), a1);
+-            b1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + G + k + 8), b1);
+-            c1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + 2 * G + k + 8), c1);
+-            d1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + 3 * G + k + 8), d1);
+-        }
+-        const auto ab = _mm256_hadd_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(b0, b1));
+-        const auto cd = _mm256_hadd_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(d0, d1));
+-        const auto sums = _mm256_hadd_ps(ab, cd);
+-        _mm_storeu_ps(term + j, _mm_add_ps(_mm256_castps256_ps128(sums),
+-                                          _mm256_extractf128_ps(sums, 1)));
++#ifdef _MSC_VER
++__forceinline
++#else
++inline __attribute__((always_inline))
++#endif
++void applyLoss(const float *__restrict matrix, const float *__restrict rhs, float *__restrict term) {
++    const __m256 x0 = _mm256_loadu_ps(rhs + 0);
++    const __m256 x1 = _mm256_loadu_ps(rhs + 8);
++    const __m256 x2 = _mm256_loadu_ps(rhs + 16);
++    const __m256 x3 = _mm256_loadu_ps(rhs + 24);
++    const __m256 x4 = _mm256_loadu_ps(rhs + 32);
++    const __m256 x5 = _mm256_loadu_ps(rhs + 40);
++    const __m256 x6 = _mm256_loadu_ps(rhs + 48);
++    const __m256 x7 = _mm256_loadu_ps(rhs + 56);
++    for (int j = 0; j < 64; j += 4, matrix += 256) {
++        __m256 e0 = _mm256_setzero_ps(), o0 = e0;
++        __m256 e1 = _mm256_setzero_ps(), o1 = e1;
++        __m256 e2 = _mm256_setzero_ps(), o2 = e2;
++        __m256 e3 = _mm256_setzero_ps(), o3 = e3;
++        e0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(matrix + 0), e0);
++        e1 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(matrix + 64), e1);
++        e2 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(matrix + 128), e2);
++        e3 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(matrix + 192), e3);
++        o0 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(matrix + 8), o0);
++        o1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(matrix + 72), o1);
++        o2 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(matrix + 136), o2);
++        o3 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(matrix + 200), o3);
++        e0 = _mm256_fmadd_ps(x2, _mm256_loadu_ps(matrix + 16), e0);
++        e1 = _mm256_fmadd_ps(x2, _mm256_loadu_ps(matrix + 80), e1);
++        e2 = _mm256_fmadd_ps(x2, _mm256_loadu_ps(matrix + 144), e2);
++        e3 = _mm256_fmadd_ps(x2, _mm256_loadu_ps(matrix + 208), e3);
++        o0 = _mm256_fmadd_ps(x3, _mm256_loadu_ps(matrix + 24), o0);
++        o1 = _mm256_fmadd_ps(x3, _mm256_loadu_ps(matrix + 88), o1);
++        o2 = _mm256_fmadd_ps(x3, _mm256_loadu_ps(matrix + 152), o2);
++        o3 = _mm256_fmadd_ps(x3, _mm256_loadu_ps(matrix + 216), o3);
++        e0 = _mm256_fmadd_ps(x4, _mm256_loadu_ps(matrix + 32), e0);
++        e1 = _mm256_fmadd_ps(x4, _mm256_loadu_ps(matrix + 96), e1);
++        e2 = _mm256_fmadd_ps(x4, _mm256_loadu_ps(matrix + 160), e2);
++        e3 = _mm256_fmadd_ps(x4, _mm256_loadu_ps(matrix + 224), e3);
++        o0 = _mm256_fmadd_ps(x5, _mm256_loadu_ps(matrix + 40), o0);
++        o1 = _mm256_fmadd_ps(x5, _mm256_loadu_ps(matrix + 104), o1);
++        o2 = _mm256_fmadd_ps(x5, _mm256_loadu_ps(matrix + 168), o2);
++        o3 = _mm256_fmadd_ps(x5, _mm256_loadu_ps(matrix + 232), o3);
++        e0 = _mm256_fmadd_ps(x6, _mm256_loadu_ps(matrix + 48), e0);
++        e1 = _mm256_fmadd_ps(x6, _mm256_loadu_ps(matrix + 112), e1);
++        e2 = _mm256_fmadd_ps(x6, _mm256_loadu_ps(matrix + 176), e2);
++        e3 = _mm256_fmadd_ps(x6, _mm256_loadu_ps(matrix + 240), e3);
++        o0 = _mm256_fmadd_ps(x7, _mm256_loadu_ps(matrix + 56), o0);
++        o1 = _mm256_fmadd_ps(x7, _mm256_loadu_ps(matrix + 120), o1);
++        o2 = _mm256_fmadd_ps(x7, _mm256_loadu_ps(matrix + 184), o2);
++        o3 = _mm256_fmadd_ps(x7, _mm256_loadu_ps(matrix + 248), o3);
++        const __m256 s0 = _mm256_add_ps(e0, o0);
++        const __m256 s1 = _mm256_add_ps(e1, o1);
++        const __m256 s2 = _mm256_add_ps(e2, o2);
++        const __m256 s3 = _mm256_add_ps(e3, o3);
++        const __m256 a = _mm256_hadd_ps(s0, s1);
++        const __m256 b = _mm256_hadd_ps(s2, s3);
++        const __m256 c = _mm256_hadd_ps(a, b);
++        _mm_storeu_ps(term + j, _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1)));
+     }
+ }
+ #endif
+@@ -99,21 +151,35 @@
+     int heads, n;
+     Vec R, q, v;
+     std::vector<float> delta = std::vector<float>(n * G);
++#ifdef _WIN32
++    Vec tileQ = Vec(n), tileV = Vec(n), tileWeights = Vec(n);
++    bool tileWeightsReady = false;
++    int tileCooldown = 0;
++#endif
+     double height[3], speed[3]{};
+     Music(int heads_, int n_) : heads(heads_), n(n_), R(n * G), q(n), v(n) {
+         std::fill_n(height, 3, lifted_clearance);
+     }
+-    int refreshPacked(const double *triangle, int begin, int end) {
++    int refresh(const double *d, int begin, int end) {
++#ifndef _WIN32
++        for (int i = begin * G; i < end * G; ++i)
++            R[i] = .5 * h * d[i];
++#endif
+         for (int b = begin; b < end; b += G) {
++#ifdef _WIN32
++            if (loss19::invert(d + b / G * triangleSize, delta.data() + b * G, .5 * h))
++                continue;
++#endif
+             auto a = R.data() + b * G;
+-            // Both lower-triangle solvers view this storage in column-major order.
+-            const double *values = triangle + b / G * triangleSize;
++#ifdef _WIN32
++            // LLT's default lower triangle is row-major upper in this
++            // column-major map. The original upper triangle is unused.
++            auto values = d + b / G * triangleSize;
+             for (int row = 0; row < G; ++row) {
+                 for (int col = row; col < G; ++col)
+                     a[row * G + col] = .5 * h * *values++;
+                 a[row * G + row] += 1.;
+             }
+-#ifdef _WIN32
+             using Block = Eigen::Matrix<double, G, G>;
+             Eigen::Map<Block> matrix(a);
+             Eigen::LLT<Block> factor(matrix);
+@@ -121,6 +187,8 @@
+                 return 1;
+             matrix = factor.solve(Block::Identity());
+ #else
++            for (int j = 0; j < G; ++j)
++                a[j * G + j] += 1.;
+             char tri = 'L';
+             int size = G, info;
+             dpotrf_(&tri, &size, a, &size, &info);
+@@ -133,12 +201,20 @@
+             for (int i = 0; i < G; ++i)
+                 for (int j = 0; j < i; ++j)
+                     a[i * G + j] = a[j * G + i];
+-        }
++#ifdef _WIN32
++            for (int i = b; i < b + G; ++i)
++                for (int j = 0; j < G; ++j)
++                    delta[i * G + j] = float(R[i * G + j] - (i % G == j));
++#endif
++        }
++#ifndef _WIN32
+         for (int i = begin; i < end; ++i)
+             for (int j = 0; j < G; ++j)
+                 delta[i * G + j] = float(R[i * G + j] - (i % G == j));
++#endif
+         return 0;
+     }
++    int refresh(const double *d) { return refresh(d, 0, n); }
+ };
+ static int music_block(Music *x, int count, double mass, const double *k, const double *P,
+                        const double *W, const double *lift, double *acc) {
+@@ -149,6 +225,53 @@
+         for (int j = 0; j < x->heads; ++j) {
+             const auto z = lift + (t * x->heads + j) * 2;
+             auto &y = x->height[j], &s = x->speed[j];
++#ifdef _WIN32
++            double support =
++                cf(z[0]-y,z[1]-s,lifter_stiffness,700000.);
++            auto a = P + 2 * j * n, b = a + n;
++            // The model consists of 64-mode groups. Preserve the two 4-lane
++            // FMA chains of each MSVC dot, and share all four streams.
++            __m256d sums[4][2]{};
++            for (int r = 0; r < n; r += 8) {
++                for (int l = 0; l < 2; ++l) {
++                    const int i = r + l*4;
++                    auto aa = _mm256_loadu_pd(a+i), bb = _mm256_loadu_pd(b+i);
++                    auto qq = _mm256_loadu_pd(q+i), vv = _mm256_loadu_pd(v+i);
++                    sums[0][l] = _mm256_fmadd_pd(aa,qq,sums[0][l]);
++                    sums[1][l] = _mm256_fmadd_pd(bb,qq,sums[1][l]);
++                    sums[2][l] = _mm256_fmadd_pd(aa,vv,sums[2][l]);
++                    sums[3][l] = _mm256_fmadd_pd(bb,vv,sums[3][l]);
++                }
++            }
++            auto fold = [&] (int j) {
++                auto z = _mm256_add_pd(sums[j][1],sums[j][0]);
++                auto t = _mm256_hadd_pd(z,z);
++                return _mm_cvtsd_f64(_mm_add_pd(_mm256_extractf128_pd(t,1),_mm256_castpd256_pd128(t)));
++            };
++            double y0=fold(0), y1=fold(1), v0=fold(2), v1=fold(3);
++
++            auto w = W + 18 * j;
++            double F0 = 0., F1 = 0., total = 0.;
++            int patches = (x->heads == 3 && j == 0) ? 6 : 9;
++            for (int m = 0; m < patches; ++m) {
++                double r = w[m], u = w[9 + m];
++                double force = cf(fm(u,y1,r*y0)-y, fm(u,v1,r*v0)-s,
++                                       felt_stiffness / patches, (felt_stiffness / patches)*felt_viscosity);
++                total += force;
++                F0 = fm(force,r,F0);
++                F1 = fm(force,u,F1);
++            }
++            if (total != 0.) {
++                const auto a0 = _mm256_set1_pd(F0), a1 = _mm256_set1_pd(F1);
++                for (int i = 0; i < n; i += 4) {
++                    auto push = _mm256_fmadd_pd(a1, _mm256_loadu_pd(b+i),
++                                  _mm256_mul_pd(a0, _mm256_loadu_pd(a+i)));
++                    _mm256_storeu_pd(f+i, _mm256_sub_pd(_mm256_loadu_pd(f+i), push));
++                }
++            }
++            s = fm(h / mass, fm(-pivot_drag,s,fm(-gravity,mass,total+support)), s);
++            y = fm(h,s,y);
++#else
+             double support =
+                 contact(z[0] - y, z[1] - s, lifter_stiffness, lifter_viscosity).force.value;
+             auto a = P + 2 * j * n, b = a + n;
+@@ -170,8 +293,31 @@
+                     f[i] -= F0 * a[i] + F1 * b[i];
+             s += (h / mass) * (support + total - mass * gravity - pivot_drag * s);
+             y += h * s;
++#endif
+         }
+         for (int b = 0; b < n; b += G) {
++#ifdef _WIN32
++            alignas(32) double rhs[G];
++            alignas(32) float reduced[G], term[G];
++            for (int j = 0; j < G; j += 4) {
++                const int i = b+j;
++                auto net = _mm256_fnmadd_pd(_mm256_loadu_pd(k+i),_mm256_loadu_pd(q+i),_mm256_loadu_pd(f+i));
++                auto u = _mm256_fmadd_pd(_mm256_set1_pd(.5*h),net,_mm256_loadu_pd(v+i));
++                _mm256_store_pd(rhs+j,u);
++                _mm_store_ps(reduced+j,_mm256_cvtpd_ps(u));
++            }
++            applyLoss(x->delta.data()+b*G,reduced,term);
++            for (int j = 0; j < G; j += 4) {
++                const int i = b+j;
++                auto base = _mm256_loadu_pd(v+i);
++                auto mid = _mm256_add_pd(_mm256_load_pd(rhs+j),_mm256_cvtps_pd(_mm_load_ps(term+j)));
++                auto d = _mm256_sub_pd(mid,base);
++                auto next = _mm256_add_pd(_mm256_add_pd(d,d),base);
++                _mm256_storeu_pd(f+i,_mm256_mul_pd(d,_mm256_set1_pd(96000.)));
++                _mm256_storeu_pd(v+i,next);
++                _mm256_storeu_pd(q+i,_mm256_fmadd_pd(_mm256_set1_pd(h),next,_mm256_loadu_pd(q+i)));
++            }
++#else
+             double rhs[G], mid[G];
+             for (int j = 0; j < G; ++j) {
+                 int i = b + j;
+@@ -180,9 +326,6 @@
+             float reduced[G], term[G];
+             for (int j = 0; j < G; ++j)
+                 reduced[j] = rhs[j];
+-#ifdef _WIN32
+-            applyLoss(x->delta.data() + b * G, reduced, term);
+-#else
+             for (int j = 0; j < G; ++j) {
+                 auto row = x->delta.data() + (b + j) * G;
+                 float sum = 0.f;
+@@ -191,7 +334,6 @@
+                     sum += row[l] * reduced[l];
+                 term[j] = sum;
+             }
+-#endif
+             for (int j = 0; j < G; ++j)
+                 mid[j] = rhs[j] + term[j];
+             for (int j = 0; j < G; ++j) {
+@@ -201,7 +343,176 @@
+                 v[i] += dv;
+                 q[i] += h * v[i];
+             }
++#endif
+         }
+     }
+     return 0;
+ }
++
++#ifdef _WIN32
++// Coefficients and oscillator state are binary64. The projection of forty
++// or more ports and the final pickup acceleration are already binary32.
++inline __m256d drive4(const float *f) { return _mm256_cvtps_pd(_mm_loadu_ps(f)); }
++inline __m256d drive4(const double *f) { return _mm256_loadu_pd(f); }
++
++template<bool TrackPeak, class Sample>
++__forceinline void group19(const Sample *drive, float *out, const double *k, const float *loss,
++                    double *q, double *v, double *peak) {
++    alignas(32) double rhs[G];
++    alignas(32) float reduced[G], term[G];
++    for (int j = 0; j < G; j += 4) {
++        const auto pos = _mm256_loadu_pd(q + j);
++        if constexpr (TrackPeak) {
++            const auto abspos = _mm256_andnot_pd(_mm256_set1_pd(-0.), pos);
++            _mm256_store_pd(peak + j, _mm256_max_pd(_mm256_load_pd(peak + j), abspos));
++        }
++        const auto net = _mm256_fnmadd_pd(_mm256_loadu_pd(k+j), pos, drive4(drive+j));
++        const auto u = _mm256_fmadd_pd(_mm256_set1_pd(.5*h), net, _mm256_loadu_pd(v+j));
++        _mm256_store_pd(rhs+j,u);
++        _mm_store_ps(reduced+j,_mm256_cvtpd_ps(u));
++    }
++    applyLoss(loss,reduced,term);
++    for (int j = 0; j < G; j += 4) {
++        const auto base = _mm256_loadu_pd(v+j);
++        const auto mid = _mm256_add_pd(_mm256_load_pd(rhs+j),_mm256_cvtps_pd(_mm_load_ps(term+j)));
++        const auto d = _mm256_sub_pd(mid,base);
++        const auto next = _mm256_add_pd(_mm256_add_pd(d,d),base);
++        _mm_storeu_ps(out+j,_mm256_cvtpd_ps(_mm256_mul_pd(d,_mm256_set1_pd(96000.))));
++        _mm256_storeu_pd(v+j,next);
++        _mm256_storeu_pd(q+j,_mm256_fmadd_pd(_mm256_set1_pd(h),next,_mm256_loadu_pd(q+j)));
++    }
++}
++
++template<class Sample>
++__forceinline void contactForceGroup19(const Sample *drive, float *out, const double *k, const float *loss,
++                    double *q, double *v, const double *a, const double *b, __m256d head0, __m256d head1) {
++    alignas(32) double rhs[G];
++    alignas(32) float reduced[G], term[G];
++    for (int j = 0; j < G; j += 4) {
++        const auto pos = _mm256_loadu_pd(q + j);
++        const auto forceOffset = _mm256_fmadd_pd(head1,_mm256_loadu_pd(b+j),_mm256_mul_pd(head0,_mm256_loadu_pd(a+j)));
++        const auto driven = _mm256_sub_pd(drive4(drive+j),forceOffset);
++        const auto net = _mm256_fnmadd_pd(_mm256_loadu_pd(k+j),pos,driven);
++        const auto u = _mm256_fmadd_pd(_mm256_set1_pd(.5*h), net, _mm256_loadu_pd(v+j));
++        _mm256_store_pd(rhs+j,u);
++        _mm_store_ps(reduced+j,_mm256_cvtpd_ps(u));
++    }
++    applyLoss(loss,reduced,term);
++    for (int j = 0; j < G; j += 4) {
++        const auto base = _mm256_loadu_pd(v+j);
++        const auto mid = _mm256_add_pd(_mm256_load_pd(rhs+j),_mm256_cvtps_pd(_mm_load_ps(term+j)));
++        const auto d = _mm256_sub_pd(mid,base);
++        const auto next = _mm256_add_pd(_mm256_add_pd(d,d),base);
++        _mm_storeu_ps(out+j,_mm256_cvtpd_ps(_mm256_mul_pd(d,_mm256_set1_pd(96000.))));
++        _mm256_storeu_pd(v+j,next);
++        _mm256_storeu_pd(q+j,_mm256_fmadd_pd(_mm256_set1_pd(h),next,_mm256_loadu_pd(q+j)));
++    }
++}
++
++// Prove clearance using a positive bound on all nine E4 patches.
++// Every input projection is retained so a failed speculation can retry.
++template<class Sample>
++bool tile19(Music *x, int count, double mass, const double *k, const double *P,
++            const double *W, const double *lift, const Sample *drive, float *out) {
++    const int n=x->n;
++    if (x->tileCooldown) {
++        --x->tileCooldown;
++        return false;
++    }
++    if (count < 8 || x->height[0] < .0005)
++        return false;
++    double y=x->height[0], s=x->speed[0], minimum=y;
++    for (int t = 0; t < count; ++t) {
++        minimum=std::min(minimum,y);
++        const double support=cf(lift[2*t]-y,lift[2*t+1]-s,lifter_stiffness,700000.);
++        s=fm(h/mass,fm(-pivot_drag,s,fm(-gravity,mass,support)),s);
++        y=fm(h,s,y);
++    }
++    if (!(minimum > .0005))
++        return false;
++    // Configuration tables are immutable for the instrument lifetime.
++    if (!x->tileWeightsReady) {
++        for (int j = 0; j < n; ++j) {
++            double w=0.;
++            for (int m=0;m<9;++m)
++                w=std::max(w,std::abs(W[m])*std::abs(P[j]) + std::abs(W[9+m])*std::abs(P[n+j]));
++            x->tileWeights[j]=w;
++        }
++        x->tileWeightsReady=true;
++    }
++    auto q=x->tileQ.data(), v=x->tileV.data();
++    std::copy_n(x->q.data(),n,q);
++    std::copy_n(x->v.data(),n,v);
++    __m256d bound=_mm256_setzero_pd();
++    for (int b=0;b<n;b+=G) {
++        alignas(32) double peak[G]{};
++        for (int t=0;t<count;++t) {
++            const int j=t*n+b;
++            group19<true>(drive+j,out+j,k+b,x->delta.data()+b*G,q+b,v+b,peak);
++        }
++        for (int j=0;j<G;j+=4)
++            bound=_mm256_fmadd_pd(_mm256_load_pd(peak+j),_mm256_loadu_pd(x->tileWeights.data()+b+j),bound);
++    }
++    auto t=_mm256_hadd_pd(bound,bound);
++    const double upper=_mm_cvtsd_f64(_mm_add_pd(_mm256_extractf128_pd(t,1),_mm256_castpd256_pd128(t)));
++    if (!(minimum > 1e-12 + (1.+1e-9)*upper)) {
++        x->tileCooldown=8;
++        return false;
++    }
++    x->q.swap(x->tileQ);
++    x->v.swap(x->tileV);
++    x->speed[0]=s;
++    x->height[0]=y;
++    return true;
++}
++
++template<class Sample>
++void music19(Music *x, int count, double mass, const double *k, const double *P,
++             const double *W,const double *lift,const Sample *drive,float *out) {
++    if (tile19(x,count,mass,k,P,W,lift,drive,out))
++        return;
++    const int n=x->n;
++    const auto a=P,b=P+n;
++    auto q=x->q.data(),v=x->v.data();
++    for (int t=0;t<count;++t) {
++        const auto f=drive+n*t;
++        __m256d sums[4][2]{};
++        for (int r=0;r<n;r+=8) {
++            for (int l=0;l<2;++l) {
++                const int i=r+4*l;
++                const auto aa=_mm256_loadu_pd(a+i),bb=_mm256_loadu_pd(b+i);
++                const auto qq=_mm256_loadu_pd(q+i),vv=_mm256_loadu_pd(v+i);
++                sums[0][l]=_mm256_fmadd_pd(aa,qq,sums[0][l]);
++                sums[1][l]=_mm256_fmadd_pd(bb,qq,sums[1][l]);
++                sums[2][l]=_mm256_fmadd_pd(aa,vv,sums[2][l]);
++                sums[3][l]=_mm256_fmadd_pd(bb,vv,sums[3][l]);
++            }
++        }
++        const auto fold=[&](int j) {
++            auto z=_mm256_add_pd(sums[j][1],sums[j][0]);
++            auto t=_mm256_hadd_pd(z,z);
++            return _mm_cvtsd_f64(_mm_add_pd(_mm256_extractf128_pd(t,1),_mm256_castpd256_pd128(t)));
++        };
++        const double y0=fold(0),y1=fold(1),v0=fold(2),v1=fold(3);
++        auto &y=x->height[0],&s=x->speed[0];
++        const double support=cf(lift[2*t]-y,lift[2*t+1]-s,lifter_stiffness,700000.);
++        double F0=0.,F1=0.,total=0.;
++        for(int m=0;m<9;++m) {
++            const double r=W[m],u=W[9+m];
++            const double force=cf(fm(u,y1,r*y0)-y,fm(u,v1,r*v0)-s,felt_stiffness/9,(felt_stiffness/9)*felt_viscosity);
++            total+=force;
++            F0=fm(force,r,F0);
++            F1=fm(force,u,F1);
++        }
++        s=fm(h/mass,fm(-pivot_drag,s,fm(-gravity,mass,total+support)),s);
++        y=fm(h,s,y);
++        for(int j=0;j<n;j+=G) {
++            if(total!=0.) {
++                contactForceGroup19(f+j,out+t*n+j,k+j,x->delta.data()+j*G,q+j,v+j,a+j,b+j,
++                                    _mm256_set1_pd(F0),_mm256_set1_pd(F1));
++            } else
++                group19<false>(f+j,out+t*n+j,k+j,x->delta.data()+j*G,q+j,v+j,nullptr);
++        }
++    }
++}
++#endif
+--- a/native/win_pickup.hpp
++++ b/native/win_pickup.hpp
+@@ -17,21 +17,69 @@
+     std::array<C, 256> roots, z;
+     std::vector<C> taps;
+     std::array<C, 2 * bins> sum;
++    bool mirrorOK = true;
+     SplitFFT inverse{512};
+     float re[512], im[512];
+-    static C mul(C a, C b) {
++    static __forceinline C mul(C a, C b) {
+         return {_mm256_fmsub_ps(a.r, b.r, _mm256_mul_ps(a.i, b.i)),
+                 _mm256_fmadd_ps(a.i, b.r, _mm256_mul_ps(a.r, b.i))};
+     }
+-    static C add(C a, C b) { return {_mm256_add_ps(a.r, b.r), _mm256_add_ps(a.i, b.i)}; }
+-    static C sub(C a, C b) { return {_mm256_sub_ps(a.r, b.r), _mm256_sub_ps(a.i, b.i)}; }
+-    static V neg(V a) { return _mm256_sub_ps(_mm256_setzero_ps(), a); }
++    static __forceinline C add(C a, C b) { return {_mm256_add_ps(a.r, b.r), _mm256_add_ps(a.i, b.i)}; }
++    static __forceinline C sub(C a, C b) { return {_mm256_sub_ps(a.r, b.r), _mm256_sub_ps(a.i, b.i)}; }
++    static __forceinline V neg(V a) { return _mm256_sub_ps(_mm256_setzero_ps(), a); }
+     static float reduce(V a) {
+         auto b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+         b = _mm_hadd_ps(b, b);
+         return _mm_cvtss_f32(_mm_hadd_ps(b, b));
+     }
+
++    // Emit each conjugate pair together, both channels contiguous. The mode
++    // groups, horizontal reduction and inverse FFT retain the original order.
++    static int location(int k) {
++        if (k == 0) return 254;
++        if (k == 128) return 255;
++        if (k == 256) return 256;
++        return k < 128 ? 2 * (k - 1) : 2 * (255 - k) + 1;
++    }
++    template<int L>
++    __forceinline void butterfly(C a, C b, C c, C d, int j, C *dst) {
++        const int t = j * (128 / L);
++        const C w = roots[2 * t];
++        b = mul(b, w);
++        d = mul(d, w);
++        C e = add(a, b), f = sub(a, b);
++        C g = mul(add(c, d), roots[t]);
++        C i = mul(sub(c, d), roots[t + 128]);
++        dst[0]     = add(e, g);
++        dst[2 * L] = sub(e, g);
++        dst[L]     = add(f, i);
++        dst[3 * L] = sub(f, i);
++    }
++    static __forceinline C input(const float *x, int t) {
++        return {_mm256_loadu_ps(x + 2 * t * N), _mm256_loadu_ps(x + (2 * t + 1) * N)};
++    }
++    template<int L>
++    __forceinline void twoStages() {
++        for (int s = 0; s < 256; s += 4 * L)
++            for (int j = 0; j < L; ++j) {
++                auto d = z.data() + s + j;
++                butterfly<L>(d[0], d[L], d[2 * L], d[3 * L], j, d);
++            }
++    }
++    __forceinline void accumulate(const C *h, int idx, C x) {
++        for (int c = 0; c < 2; ++c) {
++            int j = 2 * idx + c;
++            sum[j] = add(sum[j], mul(x, h[j]));
++        }
++    }
++    __forceinline void single(const C *h, int k) {
++        C a = z[k & 255], b = z[(256 - k) & 255];
++        b.i = neg(b.i);
++        C w = k == 256 ? C{_mm256_set1_ps(-1.f), _mm256_setzero_ps()} : roots[k];
++        C d = mul(sub(a, b), w);
++        C x = add(add(a, b), {d.i, neg(d.r)});
++        accumulate(h, location(k), x);
++    }
+   public:
+     Pickup(const float *mic, int len) : taps(N / 8 * 2 * bins) {
+         if (len != 259)
+@@ -42,6 +90,12 @@
+             double a = -3.14159265358979323846 * i / 256;
+             roots[i] = {_mm256_set1_ps(float(std::cos(a))), _mm256_set1_ps(float(std::sin(a)))};
+         }
++        for (int k = 1; k < 128; ++k) {
++            const auto a = roots[k], b = roots[256 - k];
++            if (a.r.m256_f32[0] != -b.r.m256_f32[0] ||
++                a.i.m256_f32[0] != b.i.m256_f32[0])
++                mirrorOK = false;
++        }
+         for (int m = 0; m < N; m++)
+             for (int c = 0; c < 2; c++) {
+                 std::fill_n(re, 512, 0.f);
+@@ -50,7 +104,7 @@
+                     re[t] = mic[(2 * t + c) * N + m];
+                 inverse.run(re, im, false);
+                 for (int k = 0; k < bins; k++) {
+-                    auto &h = taps[(m / 8 * 2 + c) * bins + k];
++                    auto &h = taps[(m / 8 * bins + location(k)) * 2 + c];
+                     h.r.m256_f32[m % 8] = re[k];
+                     h.i.m256_f32[m % 8] = im[k];
+                 }
+@@ -59,39 +113,42 @@
+     void process(const float *acc, double *out) {
+         sum.fill({});
+         for (int m = 0; m < N; m += 8) {
+-            // The first two radix-2 stages duplicate the input because
+-            // the final three quarters of the time series are zero.
+-            for (int t = 0; t < 64; t++) {
+-                C v{_mm256_loadu_ps(acc + 2 * t * N + m),
+-                    _mm256_loadu_ps(acc + (2 * t + 1) * N + m)};
+-                for (int n = 0; n < 4; n++)
+-                    z[reverse[t] + n] = v;
++            // Two zero-padding stages duplicate four values. Feed the
++            // next two butterfly stages directly without storing duplicates.
++            for (int t = 0; t < 16; ++t) {
++                C a = input(acc + m, t), b = input(acc + m, t + 32);
++                C c = input(acc + m, t + 16), d = input(acc + m, t + 48);
++                for (int j = 0; j < 4; ++j)
++                    butterfly<4>(a, b, c, d, j, z.data() + reverse[t] + j);
+             }
+-            for (int half = 4; half < 256; half *= 2)
+-                for (int start = 0; start < 256; start += 2 * half)
+-                    for (int t = 0; t < half; t++) {
+-                        C a = z[start + t], b = mul(z[start + t + half], roots[t * (256 / half)]);
+-                        z[start + t] = add(a, b);
+-                        z[start + t + half] = sub(a, b);
+-                    }
+-            // Reconstruct twice the positive-frequency spectrum.
+-            auto h = taps.data() + (m / 8) * 2 * bins;
+-            for (int k = 0; k < bins; k++) {
+-                C a = z[k & 255], b = z[(256 - k) & 255];
+-                b.i = neg(b.i);
+-                C w = k == 256 ? C{_mm256_set1_ps(-1.f), _mm256_setzero_ps()} : roots[k];
+-                C d = mul(sub(a, b), w);
+-                C x = add(add(a, b), {d.i, neg(d.r)});
+-                for (int c = 0; c < 2; c++) {
+-                    int j = c * bins + k;
+-                    sum[j] = add(sum[j], mul(x, h[j]));
++            twoStages<16>();
++            twoStages<64>();
++            const auto h = taps.data() + m / 8 * 2 * bins;
++            if (mirrorOK) {
++                // For reflected bin 256-k, the sum and the twiddled
++                // difference are both conjugated. Reuse both rounded results.
++                for (int k = 1; k < 128; ++k) {
++                    C a = z[k], b = z[256 - k];
++                    b.i = neg(b.i);
++                    C d = mul(sub(a, b), roots[k]);
++                    C s = add(a, b);
++                    C x = add(s, {d.i, neg(d.r)});
++                    C y = add({s.r, neg(s.i)}, {neg(d.i), neg(d.r)});
++                    accumulate(h, 2 * (k - 1), x);
++                    accumulate(h, 2 * (k - 1) + 1, y);
+                 }
++                single(h, 0);
++                single(h, 128);
++                single(h, 256);
++            } else {
++                for (int k = 0; k < bins; ++k)
++                    single(h, k);
+             }
+         }
+         for (int c = 0; c < 2; c++) {
+             for (int k = 0; k < bins; k++) {
+-                re[k] = reduce(sum[c * bins + k].r);
+-                im[k] = reduce(sum[c * bins + k].i);
++                re[k] = reduce(sum[2 * location(k) + c].r);
++                im[k] = reduce(sum[2 * location(k) + c].i);
+                 if (k && k < 256) {
+                     re[512 - k] = re[k];
+                     im[512 - k] = -im[k];
+--- a/native/win_projection.hpp
++++ b/native/win_projection.hpp
+@@ -57,75 +57,114 @@
+     }
+ };
+
+-// Store 16 adjacent output modes for each port together. Each tile stays in
++// Store 24 adjacent output modes for each port together. Each tile stays in
+ // cache while it is reused over all time rows. Columns that are exactly
+ // silent are excluded before this step, in the original port order.
+ class DriveProjection {
+-    static constexpr int tile = 16;
++    static constexpr int tile = 24;
+     const int ports, modes;
+-    std::vector<float> coeff;
++    std::vector<float> coeff, packed;
++    std::vector<int> active;
+
+   public:
+-    DriveProjection(int p, int n, const double *drive) : ports(p), modes(n), coeff(p * n) {
+-        for (int j = 0; j < modes; j += tile)
++    DriveProjection(int p, int n, const double *drive)
++        : ports(p), modes(n), coeff(p * n), packed(p * n) {
++        active.reserve(p);
++        for (int j = 0; j < modes; j += tile) {
++            const int columns = std::min(tile, modes - j);
+             for (int k = 0; k < ports; ++k)
+-                for (int m = 0; m < tile; ++m)
+-                    coeff[j * ports + k * tile + m] = float(drive[k * modes + j + m]);
++                std::copy_n(drive + k * modes + j, columns, coeff.data() + j * ports + k * columns);
++        }
++    }
++
++    bool prepare(const int *list, int count) {
++        if (int(active.size()) == count && std::equal(active.begin(), active.end(), list))
++            return false;
++        active.assign(list, list + count);
++        if (count == ports)
++            return false;
++        for (int mode = 0; mode < modes; mode += tile) {
++            const int columns = std::min(tile, modes - mode);
++            const auto *src = coeff.data() + mode * ports;
++            auto *dst = packed.data() + mode * count;
++            for (int port : active) {
++                std::copy_n(src + port * columns, columns, dst);
++                dst += columns;
++            }
++        }
++        return true;
+     }
+
+   private:
+-    void panel(const float *force, const int *active, int width, int begin, int end,
+-               int rows, float *out, bool add) const {
+-        for (int mode = 0; mode < modes; mode += tile) {
+-            const auto *tileCoeff = coeff.data() + mode * ports;
+-            for (int row = 0; row < rows; row += 4) {
+-                const auto *x = force + row * width;
+-                auto a0 = _mm256_setzero_ps(), b0 = a0, c0 = a0, d0 = a0;
+-                auto a1 = a0, b1 = a0, c1 = a0, d1 = a0;
+-                for (int k = begin; k < end; ++k) {
+-                    const auto *w = tileCoeff + active[k] * tile;
+-                    const auto lo = _mm256_loadu_ps(w), hi = _mm256_loadu_ps(w + 8);
+-                    const auto a = _mm256_broadcast_ss(x + k);
+-                    const auto b = _mm256_broadcast_ss(x + k + width);
+-                    const auto c = _mm256_broadcast_ss(x + k + 2 * width);
+-                    const auto d = _mm256_broadcast_ss(x + k + 3 * width);
+-                    a0 = _mm256_fmadd_ps(a, lo, a0);
+-                    a1 = _mm256_fmadd_ps(a, hi, a1);
+-                    b0 = _mm256_fmadd_ps(b, lo, b0);
+-                    b1 = _mm256_fmadd_ps(b, hi, b1);
+-                    c0 = _mm256_fmadd_ps(c, lo, c0);
+-                    c1 = _mm256_fmadd_ps(c, hi, c1);
+-                    d0 = _mm256_fmadd_ps(d, lo, d0);
+-                    d1 = _mm256_fmadd_ps(d, hi, d1);
+-                }
+-                auto *y = out + row * modes + mode;
+-                if (add) {
+-                    a0 = _mm256_add_ps(_mm256_loadu_ps(y), a0);
+-                    a1 = _mm256_add_ps(_mm256_loadu_ps(y + 8), a1);
+-                    b0 = _mm256_add_ps(_mm256_loadu_ps(y + modes), b0);
+-                    b1 = _mm256_add_ps(_mm256_loadu_ps(y + modes + 8), b1);
+-                    c0 = _mm256_add_ps(_mm256_loadu_ps(y + 2 * modes), c0);
+-                    c1 = _mm256_add_ps(_mm256_loadu_ps(y + 2 * modes + 8), c1);
+-                    d0 = _mm256_add_ps(_mm256_loadu_ps(y + 3 * modes), d0);
+-                    d1 = _mm256_add_ps(_mm256_loadu_ps(y + 3 * modes + 8), d1);
+-                }
+-                _mm256_storeu_ps(y, a0);
+-                _mm256_storeu_ps(y + 8, a1);
+-                _mm256_storeu_ps(y + modes, b0);
+-                _mm256_storeu_ps(y + modes + 8, b1);
+-                _mm256_storeu_ps(y + 2 * modes, c0);
+-                _mm256_storeu_ps(y + 2 * modes + 8, c1);
+-                _mm256_storeu_ps(y + 3 * modes, d0);
+-                _mm256_storeu_ps(y + 3 * modes + 8, d1);
++    struct Sums {
++        __m256 lo, mid, hi;
++
++        template <int columns>
++        __forceinline void add(const float *force, __m256 a, __m256 b, __m256 c) {
++            const auto value = _mm256_broadcast_ss(force);
++            lo = _mm256_fmadd_ps(value, a, lo);
++            mid = _mm256_fmadd_ps(value, b, mid);
++            if constexpr (columns == 24)
++                hi = _mm256_fmadd_ps(value, c, hi);
++        }
++
++        template <int columns>
++        __forceinline void store(float *out, bool add) {
++            if (add) {
++                lo = _mm256_add_ps(_mm256_loadu_ps(out), lo);
++                mid = _mm256_add_ps(_mm256_loadu_ps(out + 8), mid);
++                if constexpr (columns == 24)
++                    hi = _mm256_add_ps(_mm256_loadu_ps(out + 16), hi);
+             }
++            _mm256_storeu_ps(out, lo);
++            _mm256_storeu_ps(out + 8, mid);
++            if constexpr (columns == 24)
++                _mm256_storeu_ps(out + 16, hi);
+         }
++    };
++
++    template <int columns>
++    void projectTile(const float *force, int width, int begin, int end, int rows,
++                     const float *tileCoeff, float *out, bool add) const {
++        for (int row = 0; row < rows; row += 4) {
++            const auto zero = _mm256_setzero_ps();
++            Sums a{zero, zero, zero}, b = a, c = a, d = a;
++            const auto *x = force + row * width + begin;
++            const auto *w = tileCoeff;
++            for (int k = begin; k < end; ++k, w += columns, ++x) {
++                const auto lo = _mm256_loadu_ps(w), mid = _mm256_loadu_ps(w + 8);
++                const auto hi = columns == 24 ? _mm256_loadu_ps(w + 16) : zero;
++                a.add<columns>(x, lo, mid, hi);
++                b.add<columns>(x + width, lo, mid, hi);
++                c.add<columns>(x + 2 * width, lo, mid, hi);
++                d.add<columns>(x + 3 * width, lo, mid, hi);
++            }
++            auto *y = out + row * modes;
++            a.store<columns>(y, add);
++            b.store<columns>(y + modes, add);
++            c.store<columns>(y + 2 * modes, add);
++            d.store<columns>(y + 3 * modes, add);
++        }
++    }
++
++    void panel(const float *force, int width, int begin, int end,
++               int rows, float *out, bool add, int firstMode, int endMode) const {
++        const auto *data = width == ports ? coeff.data() : packed.data();
++        int mode = firstMode;
++        for (; mode + tile <= endMode; mode += tile)
++            projectTile<tile>(force, width, begin, end, rows,
++                              data + mode * width + begin * tile, out + mode, add);
++        if (mode < endMode)
++            projectTile<16>(force, width, begin, end, rows,
++                            data + mode * width + begin * 16, out + mode, add);
+     }
+
+   public:
+     // Preserve each original reduction panel before skipping silent ports.
+     // The original depth is either the packed width or all wire ports.
+-    void grouped(const float *force, const int *active, int count, int depth, int kc,
+-                 int rows, float *out) const {
++    void grouped(const float *force, int depth, int kc, int rows, float *out,
++                 int firstMode, int endMode) const {
++        const int count = int(active.size());
+         int begin = 0;
+         for (int end = kc; begin < count; end += kc) {
+             int stop = begin;
+@@ -135,7 +174,7 @@
+                 while (stop < count && active[stop] < end)
+                     ++stop;
+             if (stop != begin)
+-                panel(force, active, count, begin, stop, rows, out, begin != 0);
++                panel(force, count, begin, stop, rows, out, begin != 0, firstMode, endMode);
+             begin = stop;
+         }
+     }
+--- a/native/win_workers.hpp
++++ b/native/win_workers.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <windows.h>
++#include "win_placement19.hpp"
+ #include <bcrypt.h>
+ #include <exception>
+ #include <semaphore>
+@@ -32,7 +33,8 @@
+     std::thread worker;
+
+   public:
+-    explicit BlockWorker(bool live) : worker([this, live] {
++    explicit BlockWorker(bool live, int role=-1) : worker([this, live, role] {
++        place19::Placement placement(role);
+         AudioPolicy policy(live);
+         for (;;) {
+             ready.acquire();
+--- a/plugin/adapter.hpp
++++ b/plugin/adapter.hpp
+@@ -30,7 +30,10 @@
+     }
+ };
+ class Inbox {
++  public:
+     static constexpr size_t cap = 2048;
++
++  private:
+     std::array<Event, cap> fifo{}, heap{};
+     std::atomic<uint64_t> write{0}, read{0};
+     std::atomic_flag producer = ATOMIC_FLAG_INIT;
+@@ -132,6 +135,56 @@
+         e.frame = native % 128;
+         batch[count++] = e;
+     }
++#ifdef _WIN32
++    static constexpr uint64_t lookaheadBlocks = 8;
++    struct PendingEvent {
++        uint64_t time;
++        Cmd command;
++    };
++    std::array<PendingEvent, Inbox::cap> pendingEvents{};
++    unsigned pendingUsed = 0;
++
++    // Replay the input clock on a copy of the pending block. The ordinary
++    // render still applies mute, reset and idle accounting at their exact
++    // output times. It also owns the eight-block output schedule.
++    bool submitAhead(Inbox &input, unsigned frames) {
++        Cmd pending[256];
++        std::copy_n(batch, count, pending);
++        int used = count;
++        auto at = native, p = phase;
++        pendingUsed = 0;
++        auto append = [&](Cmd event) {
++            const auto frame = uint32_t(at % 128);
++            if (used == 256) {
++                used = 0;
++                pending[used++] = {frame, 120, 0};
++            }
++            if (event.key == 120)
++                used = 0;
++            event.frame = frame;
++            pending[used++] = event;
++        };
++        if (resetPending)
++            append({0, 120, 0});
++        for (auto time = host; time < host + frames; ++time) {
++            Cmd event;
++            while (input.pop(time, event)) {
++                pendingEvents[pendingUsed++] = {time, event};
++                append(event);
++            }
++            const auto advanced = p + 48000 * scale;
++            const auto nextAt = at + advanced / ticks;
++            if (nextAt / 128 != at / 128) {
++                if (piano.submitAt(pending, used, at / 128) != 1)
++                    return false;
++                used = 0;
++            }
++            at = nextAt;
++            p = advanced % ticks;
++        }
++        return true;
++    }
++#endif
+     // Consume each output exactly once. Hosts can pull several blocks per
+     // callback and can render faster than real time on export.
+     bool readOutput(bool offline) {
+@@ -191,8 +244,36 @@
+         level = -1;
+     }
+     bool render(Inbox &input, float *left, float *right, unsigned frames, double gain,
+-                bool offline = false, [[maybe_unused]] bool paced = true) {
++                bool offline = false) {
+         input.collect(host);
++#ifdef _WIN32
++        const auto limit = unsigned((lookaheadBlocks * 128 - 1) * ticks / (48000 * scale));
++        while (frames) {
++            const unsigned take = std::min(frames, limit);
++            // Quiet can advance at most once per crossed output block.
++            // Near suspension, let the original loop decide which to run.
++            const auto end = native + (phase + uint64_t(take) * 48000 * scale) / ticks;
++            const auto blocks = end / 128 - native / 128;
++            const bool ahead = blocks && quiet + blocks + 1 < quietLimit;
++            if ((ahead && !submitAhead(input, take)) ||
++                !renderSlice(input, left, right, take, gain, offline, ahead))
++                return false;
++            left += take;
++            right += take;
++            frames -= take;
++        }
++        return true;
++#else
++        return renderSlice(input, left, right, frames, gain, offline, false);
++#endif
++    }
++
++  private:
++    bool renderSlice(Inbox &input, float *left, float *right, unsigned frames, double gain,
++                     bool offline, bool ahead) {
++#ifdef _WIN32
++        unsigned eventIndex = 0;
++#endif
+         if (level < 0)
+             level = gain;
+         const double smoothing = 1 - std::exp(-1. / (.005 * rate));
+@@ -220,9 +301,17 @@
+                 command({0, 120, 0});
+                 resetPending = false;
+             }
+-            Cmd e;
+-            while (input.pop(host, e))
+-                command(e);
++#ifdef _WIN32
++            if (ahead) {
++                while (eventIndex < pendingUsed && pendingEvents[eventIndex].time == host)
++                    command(pendingEvents[eventIndex++].command);
++            } else
++#endif
++            {
++                Cmd e;
++                while (input.pop(host, e))
++                    command(e);
++            }
+             double l = 0, r = 0;
+             if (rate == 48000) {
+                 l = history[native % 128][0];
+@@ -247,11 +336,7 @@
+             // the time between callbacks without increasing output delay.
+             if (nextNative / 128 != native / 128) {
+                 bool run = count || quiet < quietLimit;
+-#if defined(__APPLE__)
+-                if (run && piano.submitAt(batch, count, native / 128, offline || !paced) != 1)
+-#else
+-                if (run && piano.submitAt(batch, count, native / 128) != 1)
+-#endif
++                if (run && !ahead && piano.submitAt(batch, count, native / 128) != 1)
+                     return false;
+                 scheduled[(native % lead) / 128] = run;
+                 count = 0;
+--- a/source/engine/crates/piano-core/src/engine.rs
++++ b/source/engine/crates/piano-core/src/engine.rs
+@@ -1401,7 +1401,7 @@
+         self.update_dampers_with(len, None)
+     }
+
+-    fn update_dampers_with(&mut self, len: usize, wire: Option<&[wire_source::DamperKicks]>) {
++    fn update_dampers_with(&mut self, len: usize, wire: Option<&[[Vec<crate::complex::C64>;2]]>) {
+         let law = self.live.damper;
+         let dt = len as f64 / self.cfg.sample_rate;
+         let pedal = law.pedal_engagement(self.sustain);
+@@ -1416,22 +1416,9 @@
+             if v.engagement < 0.05 && e >= 0.05 {
+                 let noise = self.live.noise;
+                 let impulse = noise.damper_mass * noise.damper_speed * v.damper_speed;
+-                let cached = wire.and_then(|tables| {
+-                    let kicks = &tables[(v.note - 21) as usize];
+-                    if v.bank.is_empty() {
+-                        None
+-                    } else if v.damper_speed == 1.0 {
+-                        Some(&kicks[0])
+-                    } else if v.damper_speed == 0.2 {
+-                        Some(&kicks[1])
+-                    } else {
+-                        None
+-                    }
+-                });
+-                if let Some(deltas) = cached {
+-                    if impulse != 0.0 {
+-                        v.apply_wire_kick(nm, deltas);
+-                    }
++                let known = if v.damper_speed == 1.0 { Some(0) } else if v.damper_speed == 0.2 { Some(1) } else { None };
++                if let (Some(tables), Some(i), false) = (wire, known, v.bank.is_empty()) {
++                    if impulse != 0.0 { v.apply_wire_kick(nm, &tables[(v.note-21) as usize][i]); }
+                 } else {
+                     v.damper_kick(nm, impulse, law.position, law.width, noise.damper_landing);
+                 }
+@@ -1445,9 +1432,7 @@
+             }
+         }
+         // The capture source reads primary string forces exclusively.
+-        if wire.is_some() {
+-            return;
+-        }
++        if wire.is_some() { return; }
+         // The strings at rest soak up less of the board's vibration while
+         // the pedal lifts their dampers (Soundboard::load_strings,
+         // SoundboardParams::string_load_free).
+--- a/source/engine/crates/piano-core/src/engine/wire_source.rs
++++ b/source/engine/crates/piano-core/src/engine/wire_source.rs
+@@ -9,9 +9,6 @@
+ // For small active sets the pool wake-up and synchronization cost more
+ // than rendering the wires on the source thread. Keep helpers for dense runs.
+ const PARALLEL_MIN_VOICES: usize = 24;
+-
+-// Full-speed key releases and the 0.2 pedal release are the two fixed impulses.
+-pub(super) type DamperKicks = [Vec<crate::complex::C64>; 2];
+
+ pub struct WireSource {
+     engine: Engine,
+@@ -21,7 +18,7 @@
+     frames: usize,
+     parallel_launch: bool,
+     rendered: [bool; 88],
+-    damper_impulses: Vec<DamperKicks>,
++    damper_impulses: Vec<[Vec<crate::complex::C64>;2]>,
+ }
+
+ impl WireSource {
+@@ -90,27 +87,19 @@
+             voice.release_acoustic_buffers();
+         }
+
+-        // The private engine holds this model for the source lifetime. Keep
+-        // the complete f64 impulse response for both speeds, including every
+-        // original multiply and divide before modal-state rounding.
+-        let damper_impulses = {
+-            let _denormals = DenormalGuard::new();
+-            let noise = engine.live.noise;
+-            let law = engine.live.damper;
+-            engine.inst.table.notes().iter().map(|nm| {
+-                [1.0, 0.2].map(|speed| {
+-                    let impulse = noise.damper_mass * noise.damper_speed * speed;
+-                    let mut deltas = Vec::new();
+-                    if nm.has_damper && impulse != 0.0 {
+-                        crate::voice::Voice::damper_deltas(
+-                            nm, impulse, law.position, law.width, noise.damper_landing, nm.modes.len(),
+-                            |_, values| deltas.extend_from_slice(values),
+-                        );
+-                    }
+-                    deltas
+-                })
+-            }).collect()
+-        };
++        let noise = engine.live.noise;
++        let law = engine.live.damper;
++        let damper_impulses = engine.inst.table.notes().iter().map(|nm| {
++            [1.0, 0.2].map(|speed| {
++                let impulse = noise.damper_mass * noise.damper_speed * speed;
++                let mut deltas = Vec::new();
++                if impulse != 0.0 {
++                    crate::voice::Voice::damper_deltas(nm, impulse, law.position, law.width, noise.damper_landing,
++                        nm.modes.len(), |_, values| deltas.extend_from_slice(values));
++                }
++                deltas
++            })
++        }).collect();
+
+         Ok(Self {
+             damper_impulses,
+@@ -141,16 +130,11 @@
+                     | Event::AllNotesOff
+             )));
+         let _denormals = DenormalGuard::new();
+-        // Only previously rendered rows can contain force. Clear their full
+-        // old length, including the tail when this call is shorter.
+-        for (i, rendered) in self.rendered.iter_mut().enumerate() {
+-            if *rendered {
+-                self.bridge[i][..self.frames].fill([0.0; 3]);
+-                self.front[i][..self.frames].fill([0.0; 3]);
+-                *rendered = false;
+-            }
+-        }
+         self.frames = frames;
++        self.rendered.fill(false);
++        for key in self.bridge.iter_mut().chain(&mut self.front) {
++            key[..frames].fill([0.0; 3]);
++        }
+         let mut event_index = 0;
+         for start in (0..frames).step_by(SUB_BLOCK) {
+             let end = (start + SUB_BLOCK).min(frames);
+--- a/source/engine/crates/piano-core/src/modal.rs
++++ b/source/engine/crates/piano-core/src/modal.rs
+@@ -210,7 +210,9 @@
+
+ pub(crate) struct WireOutputTable {
+     weights: Vec<WireWeights>,
++    #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+     signs: Vec<Option<[u32; LANES]>>,
++    #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+     prefix: usize,
+     wires: usize,
+ }
+@@ -225,41 +227,42 @@
+                 }
+             }
+         }
++        #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+         let signs: Vec<_> = weights.iter().map(|w| {
+-            let mut signs = [0; LANES];
+-            for (lane, sign) in signs.iter_mut().enumerate() {
+-                let mut polarity = None;
+-                for wire in &w[..wires] {
+-                    for i in 0..2 {
+-                        let bridge = wire[i][lane];
+-                        let front = wire[i + 2][lane];
+-                        if !bridge.is_finite() || !front.is_finite() {
+-                            return None;
++                // Only combine ends whose actual rounded coefficients agree.
++                let mut signs = [0u32; LANES];
++                for l in 0..LANES {
++                    let mut sign = None;
++                    for row in &w[..wires] {
++                        for i in 0..2 {
++                            let b = row[i][l];
++                            let a = row[i+2][l];
++                            if b == 0.0 && a == 0.0 { continue; }
++                            let xor = a.to_bits() ^ b.to_bits();
++                            if xor & 0x7fff_ffff != 0 || sign.is_some_and(|saved| saved != xor) {
++                                return None;
++                            }
++                            sign = Some(xor);
+                         }
+-                        if (bridge.to_bits() | front.to_bits()) & 0x7fff_ffff == 0 {
+-                            continue;
+-                        }
+-                        let xor = front.to_bits() ^ bridge.to_bits();
+-                        if xor & 0x7fff_ffff != 0 || polarity.is_some_and(|s| s != xor) {
+-                            return None;
+-                        }
+-                        polarity = Some(xor);
+                     }
+-                }
+-                *sign = polarity.unwrap_or(0);
+-            }
+-            Some(signs)
+-        }).collect();
+-        // A common sign across initial chunks permits folding the bridge
+-        // once before constructing the front lanes. Zero-weight lanes
+-        // impose no polarity constraint.
++                    signs[l] = sign.unwrap_or(0);
++                }
++                Some(signs)
++            }).collect();
++        #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+         let prefix = signs.first().copied().flatten().map_or(0, |first| {
+             signs.iter().zip(&weights).take_while(|(sign, weight)| {
+                 sign.is_some_and(|s| (0..LANES).all(|l| s[l] == first[l] ||
+-                    weight[..wires].iter().all(|w| (w[0][l].to_bits() | w[1][l].to_bits()) & 0x7fff_ffff == 0)))
++                    weight[..wires].iter().all(|w| w[0][l] == 0.0 && w[1][l] == 0.0)))
+             }).count()
+         });
+-        Self { weights, signs, prefix, wires }
++        Self {
++            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
++            signs,
++            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
++            prefix,
++            weights, wires,
++        }
+     }
+ }
+
+@@ -651,25 +654,29 @@
+         for (bridge, front) in bridge.chunks_mut(tile).zip(front.chunks_mut(tile)) {
+             let sums = &mut scratch.0[..bridge.len()];
+             sums.fill([[[0.0; LANES]; 2]; 3]);
++            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+             let prefix = table.prefix.min(chunks.len());
+-            let shared = if prefix >= 3 { prefix } else { 0 };
+-            if shared > 0 {
++            #[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx2")))]
++            let prefix = 0;
++            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
++            if prefix >= 3 {
+                 let signs = table.signs[0].as_ref().unwrap();
+-                for (chunk, weights) in chunks[..shared].iter_mut().zip(&table.weights) {
++                for (chunk, weights) in chunks[..prefix].iter_mut().zip(&table.weights) {
+                     wire_shared::<W, true>(chunk, weights, signs, sums);
+                 }
+                 // Addition commutes with sign inversion in round-to-nearest,
+                 // apart from the sign of a numeric zero. Output rows start at +0.
+                 for sample in &mut *sums {
+-                    for [bridge, front] in &mut sample[..W] {
++                    for [bridge,front] in &mut sample[..W] {
+                         for i in 0..LANES {
+                             front[i] = f32::from_bits(bridge[i].to_bits() ^ signs[i]);
+                         }
+                     }
+                 }
+             }
+-            for (index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(shared) {
+-                if let Some(signs) = &table.signs[index] {
++            for (_index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(if prefix>=3 {prefix} else {0}) {
++                #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
++                if let Some(signs) = &table.signs[_index] {
+                     wire_shared::<W, false>(chunk, weights, signs, sums);
+                     continue;
+                 }
+@@ -806,42 +813,6 @@
+             _mm256_storeu_ps(chunk.zi.as_mut_ptr().add(h), zi);
+         }
+     }
+-}
+-
+-// Preserve the two separate products in each complex projection on NEON
+-// and scalar targets. Only table-certified sign bits are shared.
+-#[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx2")))]
+-#[inline(always)]
+-fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(
+-    chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums],
+-) {
+-    #[cfg(target_arch = "aarch64")]
+-    type V = crate::simd::arm::N;
+-    #[cfg(not(target_arch = "aarch64"))]
+-    type V = [f32; LANES];
+-    let (mut zr, mut zi) = (V::ld(&chunk.zr), V::ld(&chunk.zi));
+-    let (pr, pi) = (V::ld(&chunk.pr), V::ld(&chunk.pi));
+-    for sample in sums {
+-        let r = pr.mul(zr).sub(pi.mul(zi));
+-        let i = pr.mul(zi).add(pi.mul(zr));
+-        zr = r;
+-        zi = i;
+-        for wire in 0..W {
+-            let [br, bi, _, _] = &weights[wire];
+-            let out = V::ld(br).mul(r).sub(V::ld(bi).mul(i));
+-            let [bridge, front] = &mut sample[wire];
+-            V::ld(bridge).add(out).st(bridge);
+-            if !BRIDGE_ONLY {
+-                let mut lanes = [0.0; LANES];
+-                out.st(&mut lanes);
+-                for l in 0..LANES {
+-                    front[l] += f32::from_bits(lanes[l].to_bits() ^ signs[l]);
+-                }
+-            }
+-        }
+-    }
+-    zr.st(&mut chunk.zr);
+-    zi.st(&mut chunk.zi);
+ }
+
+ // Transpose across eight frames so each lane retains the scalar fold order.
+--- a/source/src/lib.rs
++++ b/source/src/lib.rs
+@@ -17,11 +17,13 @@
+     source: WireSource,
+     events: Vec<TimedEvent>,
+     ports: Vec<(u8, usize, bool)>,
++    #[cfg(windows)]
+     packed: Option<Vec<(u8, usize, usize)>>,
+ }
+
+ // Only specialize complete runs of front/bridge pairs. Other port lists
+ // retain the original scatter, including duplicates and nonstandard orders.
++#[cfg(windows)]
+ fn packed_ports(ports: &[(u8, usize, bool)]) -> Option<Vec<(u8, usize, usize)>> {
+     let mut groups = Vec::new();
+     let mut j = 0;
+@@ -30,7 +32,7 @@
+         let start = j;
+         while j < ports.len() && ports[j].0 == key {
+             let slot = (j - start) / 2;
+-            if slot >= 3 || ports[j] != (key, slot, false) || ports.get(j + 1) != Some(&(key, slot, true)) {
++            if slot >= 3 || ports[j] != (key, slot, false) || ports.get(j+1) != Some(&(key, slot, true)) {
+                 return None;
+             }
+             j += 2;
+@@ -40,13 +42,14 @@
+     Some(groups)
+ }
+
++#[cfg(windows)]
+ #[inline(always)]
+-fn pack<const N: usize>(values: &mut [f32], width: usize, column: usize, front: &[[f32; 3]], bridge: &[[f32; 3]]) {
+-    for ((row, front), bridge) in values.chunks_exact_mut(width).zip(front).zip(bridge) {
+-        let entries = &mut row[column..column + 2 * N];
++fn pack<const N: usize>(values: &mut [f32], width: usize, column: usize, a: &[[f32;3]], b: &[[f32;3]]) {
++    for ((row, front), bridge) in values.chunks_exact_mut(width).zip(a).zip(b) {
++        let entries = &mut row[column..column+2*N];
+         for k in 0..N {
+-            entries[2 * k] = front[k];
+-            entries[2 * k + 1] = bridge[k];
++            entries[2*k] = front[k];
++            entries[2*k+1] = bridge[k];
+         }
+     }
+ }
+@@ -85,6 +88,7 @@
+                 Some(Box::new(Session {
+                     source,
+                     events: Vec::with_capacity(256),
++                    #[cfg(windows)]
+                     packed: packed_ports(&ports),
+                     ports,
+                 }))
+@@ -155,11 +159,10 @@
+         let count = ctx.ports.len();
+         let output = unsafe { slice::from_raw_parts_mut(out, frames * count) };
+         output.fill(0.0);
++        #[cfg(windows)]
+         if let Some(groups) = &ctx.packed {
+             for &(key, j, slots) in groups {
+-                if !ctx.source.rendered(key) {
+-                    continue;
+-                }
++                if !ctx.source.rendered(key) { continue; }
+                 let a = ctx.source.front(key);
+                 let b = ctx.source.bridge(key);
+                 match slots {
+--- a/vst3/plugin.cpp
++++ b/vst3/plugin.cpp
+@@ -9,7 +9,6 @@
+ #include <windows.h>
+ #include <intrin.h>
+ #else
+-#include <chrono>
+ #include <dlfcn.h>
+ #endif
+
+@@ -79,47 +78,11 @@
+     }
+ };
+
+-#ifdef __APPLE__
+-// Realtime mode is also used by scanners and by hosts rendering ahead.
+-// Observe the interval outside the plugin as well as the callback cadence.
+-struct CallbackPacing {
+-    using Clock = std::chrono::steady_clock;
+-    Clock::time_point previousEntry{}, previousReturn{};
+-    double previousPeriod = 0;
+-    int score = 0;
+-    bool paced = false;
+-
+-    bool observe(Clock::time_point entry, int frames, double rate, bool realtime) {
+-        if (!realtime) {
+-            *this = {};
+-            return false;
+-        }
+-        if (previousPeriod > 0) {
+-            const double interval = std::chrono::duration<double>(entry - previousEntry).count();
+-            const double gap = std::chrono::duration<double>(entry - previousReturn).count();
+-            const bool regular = interval >= .65 * previousPeriod &&
+-                                 interval <= 1.6 * previousPeriod && gap >= previousPeriod / 32;
+-            score = std::clamp(score + (regular ? 1 : -1), 0, 6);
+-            if (score >= 3)
+-                paced = true;
+-            else if (score == 0)
+-                paced = false;
+-        }
+-        previousEntry = entry;
+-        previousPeriod = frames / rate;
+-        return paced;
+-    }
+-};
+-#endif
+-
+ class Piano final : public AudioEffect {
+     aster::Inbox input;
+     std::unique_ptr<aster::Adapter> piano;
+     double rate = 0;
+     std::atomic<double> level{defaultLevel};
+-#ifdef __APPLE__
+-    CallbackPacing pacing;
+-#endif
+
+   public:
+     Piano() { setControllerClass(controllerID); }
+@@ -137,9 +100,6 @@
+         return !ins && outs == 1 && out && *out == SpeakerArr::kStereo ? kResultOk : kResultFalse;
+     }
+     tresult PLUGIN_API setActive(TBool active) override {
+-#ifdef __APPLE__
+-        pacing = {};
+-#endif
+         if (active) {
+ #ifdef _WIN32
+             int cpu[4]{};
+@@ -167,9 +127,6 @@
+         return AudioEffect::setActive(active);
+     }
+     tresult PLUGIN_API setProcessing(TBool on) override {
+-#ifdef __APPLE__
+-        pacing = {};
+-#endif
+         if (!on && piano) {
+             input.clear();
+             piano->reset();
+@@ -195,9 +152,6 @@
+                                                                              : kResultFalse;
+     }
+     tresult PLUGIN_API process(ProcessData &d) override {
+-#ifdef __APPLE__
+-        const auto entry = CallbackPacing::Clock::now();
+-#endif
+         if (auto *changes = d.inputParameterChanges) {
+             for (int32 j = 0; j < changes->getParameterCount(); ++j) {
+                 auto *q = changes->getParameterData(j);
+@@ -248,15 +202,7 @@
+             return kResultFalse;
+         d.outputs[0].silenceFlags = 0;
+         double gain = std::pow(10., (level.load() * 72. - 60.) / 20.);
+-        const bool offline = d.processMode != kRealtime;
+-#ifdef __APPLE__
+-        const bool paced = pacing.observe(entry, d.numSamples, rate, !offline);
+-        const bool ok = piano->render(input, out[0], out[1], d.numSamples, gain, offline, paced);
+-        pacing.previousReturn = CallbackPacing::Clock::now();
+-#else
+-        const bool ok = piano->render(input, out[0], out[1], d.numSamples, gain, offline);
+-#endif
+-        if (ok)
++        if (piano->render(input, out[0], out[1], d.numSamples, gain, d.processMode != kRealtime))
+             return kResultOk;
+         std::fill_n(out[0], d.numSamples, 0.f);
+         std::fill_n(out[1], d.numSamples, 0.f);

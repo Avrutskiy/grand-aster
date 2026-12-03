@@ -10,7 +10,9 @@ function Run([string]$program, [string[]]$options) {
 }
 $env:CARGO_ENCODED_RUSTFLAGS = @('-Ctarget-feature=+avx2,+fma,+crt-static',
     "--remap-path-prefix=$HOME=/build/home", "--remap-path-prefix=$PWD=/build/grand-aster") -join [char]31
-Run cargo @('build','--release','--locked','-j6','--manifest-path','source/Cargo.toml')
+Run cmake @('-P','vst3/windows/prepare.cmake')
+$env:CARGO_TARGET_DIR = "$PWD/build/windows-cargo"
+Run cargo @('build','--release','--locked','-j6','--manifest-path','build/windows-source/source/Cargo.toml')
 Run cmake @('-P','vst3/deps.cmake')
 $cmakeRoot = $PWD.Path.Replace('\', '/')
 Run cmake @('-G','Visual Studio 17 2022','-A','x64','-S','vst3','-B','build/vst',

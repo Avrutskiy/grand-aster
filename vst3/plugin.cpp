@@ -268,8 +268,8 @@ class Piano final : public AudioEffect {
 } // namespace
 BEGIN_FACTORY_DEF("Avrutskiy", "https://github.com/Avrutskiy/grand-aster", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(processorID), PClassInfo::kManyInstances, kVstAudioEffectClass,
-           "Grand Aster", 0, "Instrument|Piano", "0.1.0-rc.5", kVstVersionString, Piano::create)
+           "Grand Aster", 0, "Instrument|Piano", "0.1.0-rc.6", kVstVersionString, Piano::create)
 DEF_CLASS2(INLINE_UID_FROM_FUID(controllerID), PClassInfo::kManyInstances,
-           kVstComponentControllerClass, "Grand Aster Controller", 0, "", "0.1.0-rc.5",
+           kVstComponentControllerClass, "Grand Aster Controller", 0, "", "0.1.0-rc.6",
            kVstVersionString, Controller::create)
 END_FACTORY
