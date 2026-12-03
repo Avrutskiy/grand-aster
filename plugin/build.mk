@@ -13,5 +13,5 @@ build/au.o: plugin/au.cpp $(wildcard plugin/*.hpp native/*.hpp)
 	$(CXX) $(FLAGS) -Wall -Wextra -c $< -o $@
 build/GrandAster: build/au.o build/engine.o $(SDK) $(LIB)
 	$(CXX) $(FLAGS) -bundle -Wl,-dead_strip -Wl,-exported_symbol,_GrandAsterFactory $^ $(FRAMEWORKS) -o $@
-build/check: tests/host.cpp
+build/check: tests/host.cpp tests/score.hpp
 	$(CXX) $(FLAGS) -Wall -Wextra -Werror $< $(FRAMEWORKS) -o $@

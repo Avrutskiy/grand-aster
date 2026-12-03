@@ -43,3 +43,5 @@ The sustain pedal lifts the dampers together. Releasing it leaves held keys free
 The receiver converts motion into pressure at two fixed virtual microphones. Each side has its own frequency response and propagation delays. A short stereo filter for each force input restores part of the response omitted by the smaller set of modes. The filters use a fixed response, so the moving receiver carries the changes due to key and pedal motion.
 
 The plugin generates the strikes and ringing as you play. Its stored tables describe physical responses and voicing. The host’s gain control scales both channels together.
+
+The [CPU design guide](docs/CPU_INSTRUMENT_DESIGN.md) follows the same signal through the workers and explains how to check sound, latency and real-time performance after a change.

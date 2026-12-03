@@ -17,6 +17,38 @@ pub struct Session {
     source: WireSource,
     events: Vec<TimedEvent>,
     ports: Vec<(u8, usize, bool)>,
+    packed: Option<Vec<(u8, usize, usize)>>,
+}
+
+// Only specialize complete runs of front/bridge pairs. Other port lists
+// retain the original scatter, including duplicates and nonstandard orders.
+fn packed_ports(ports: &[(u8, usize, bool)]) -> Option<Vec<(u8, usize, usize)>> {
+    let mut groups = Vec::new();
+    let mut j = 0;
+    while j < ports.len() {
+        let key = ports[j].0;
+        let start = j;
+        while j < ports.len() && ports[j].0 == key {
+            let slot = (j - start) / 2;
+            if slot >= 3 || ports[j] != (key, slot, false) || ports.get(j + 1) != Some(&(key, slot, true)) {
+                return None;
+            }
+            j += 2;
+        }
+        groups.push((key, start, (j - start) / 2));
+    }
+    Some(groups)
+}
+
+#[inline(always)]
+fn pack<const N: usize>(values: &mut [f32], width: usize, column: usize, front: &[[f32; 3]], bridge: &[[f32; 3]]) {
+    for ((row, front), bridge) in values.chunks_exact_mut(width).zip(front).zip(bridge) {
+        let entries = &mut row[column..column + 2 * N];
+        for k in 0..N {
+            entries[2 * k] = front[k];
+            entries[2 * k + 1] = bridge[k];
+        }
+    }
 }
 
 /// All pointer arguments must span their declared sizes. Ports are packed
@@ -53,6 +85,7 @@ pub unsafe extern "C" fn wire_create(
                 Some(Box::new(Session {
                     source,
                     events: Vec::with_capacity(256),
+                    packed: packed_ports(&ports),
                     ports,
                 }))
             });
@@ -122,6 +155,22 @@ pub unsafe extern "C" fn wire_block(
         let count = ctx.ports.len();
         let output = unsafe { slice::from_raw_parts_mut(out, frames * count) };
         output.fill(0.0);
+        if let Some(groups) = &ctx.packed {
+            for &(key, j, slots) in groups {
+                if !ctx.source.rendered(key) {
+                    continue;
+                }
+                let a = ctx.source.front(key);
+                let b = ctx.source.bridge(key);
+                match slots {
+                    1 => pack::<1>(output, count, j, a, b),
+                    2 => pack::<2>(output, count, j, a, b),
+                    3 => pack::<3>(output, count, j, a, b),
+                    _ => unreachable!(),
+                }
+            }
+            return 0;
+        }
         for (j, &(key, slot, bridge)) in ctx.ports.iter().enumerate() {
             if !ctx.source.rendered(key) {
                 continue;

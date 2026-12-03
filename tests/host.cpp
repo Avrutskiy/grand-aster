@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -93,7 +94,7 @@ void render(AudioUnit unit, unsigned start, unsigned n, std::array<float, 2> *ou
         out[i] = {left[i], right[i]};
 }
 
-Signal run(AudioComponent component, unsigned rate, bool varying) {
+Signal run(AudioComponent component, unsigned rate, bool varying, bool switchMode = false) {
     AudioUnit unit = openUnit(component, rate);
     check(AudioUnitSetParameter(unit, 0, 0, 0, -3, 0), "gain");
     CFPropertyListRef state = nullptr;
@@ -111,9 +112,15 @@ Signal run(AudioComponent component, unsigned rate, bool varying) {
                       {6000, 0xb0, 64, 0}, {8703, 0xb0, 120, 0}, {10313, 0x90, 76, 64},
                       {13700, 0x80, 76, 0}};
     Signal audio(16000);
-    unsigned start = 0, index = 0;
+    unsigned start = 0, index = 0, callback = 0;
     const unsigned chunks[] = {7, 257, 64, 511, 1, 128, 1024};
     while (start < audio.size()) {
+        if (switchMode && callback % 5 == 0) {
+            UInt32 offline = callback % 10 == 0;
+            check(AudioUnitSetProperty(unit, kAudioUnitProperty_OfflineRender, 0, 0,
+                                       &offline, sizeof offline), "change render mode");
+        }
+        ++callback;
         unsigned n = std::min(unsigned(audio.size()) - start, varying ? chunks[index++ % 7] : 512u);
         for (auto e : events)
             if (e.t >= start && e.t < start + n)
@@ -263,6 +270,8 @@ void sleepTest(AudioComponent component, unsigned rate) {
     std::printf("%u Hz: sleep, wake and sustain passed\n", rate);
 }
 
+#include "score.hpp"
+
 int main(int argc, char **argv) {
     require(argc >= 2, "pass path to bundle executable");
     auto lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -274,8 +283,15 @@ int main(int argc, char **argv) {
     require(factory, "factory");
     // Temporary registration in this test process. No installation or device required.
     AudioComponentDescription desc{'aumu', 'GAtS', 'Avrt', 0, 0};
-    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 258, factory);
+    auto component = AudioComponentRegister(&desc, CFSTR("Avrutskiy: Grand Aster"), 259, factory);
     require(component, "register");
+    if (argc == 9 && std::string(argv[2]) == "--score") {
+        const std::string mode(argv[7]);
+        require(mode == "offline" || mode == "paced", "choose offline or paced");
+        scoreTest(component, argv[3], unsigned(std::stoul(argv[4])), unsigned(std::stoul(argv[5])),
+                  unsigned(std::stoul(argv[6])), mode == "paced", argv[8]);
+        return 0;
+    }
     if (argc == 4 && std::string(argv[2]) == "--reference") {
         reference(component, argv[3]);
         return 0;
@@ -290,7 +306,7 @@ int main(int argc, char **argv) {
         sleepTest(component, 48000);
         return 0;
     }
-    require(argc == 2, "expected --reference FILE, --sleep or --timing");
+    require(argc == 2, "expected --reference FILE, --sleep, --timing or --score TIMELINE RATE BUFFER SECONDS offline|paced PREFIX");
     for (unsigned rate : {48000, 44100, 96000}) {
         auto fixed = run(component, rate, false);
         auto varied = run(component, rate, true);
@@ -300,5 +316,12 @@ int main(int argc, char **argv) {
                 peak = std::max(peak, std::abs(double(fixed[i][c]) - varied[i][c]));
         std::printf("%u Hz, max difference across buffer sizes %.9g\n", rate, peak);
         require(peak < 1e-5, "buffer dependence");
+        if (rate == 48000) {
+            auto switched = run(component, rate, true, true);
+            require(switched.size() == varied.size() &&
+                    std::memcmp(switched.data(), varied.data(), varied.size() * sizeof(varied[0])) == 0,
+                    "audio changed across offline/live transitions");
+            std::puts("Offline/live transitions matched the continuous live render");
+        }
     }
 }

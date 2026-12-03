@@ -210,6 +210,8 @@ type WireSums = [[[f32; LANES]; 2]; 3];
 
 pub(crate) struct WireOutputTable {
     weights: Vec<WireWeights>,
+    signs: Vec<Option<[u32; LANES]>>,
+    prefix: usize,
     wires: usize,
 }
 
@@ -223,7 +225,41 @@ impl WireOutputTable {
                 }
             }
         }
-        Self { weights, wires }
+        let signs: Vec<_> = weights.iter().map(|w| {
+            let mut signs = [0; LANES];
+            for (lane, sign) in signs.iter_mut().enumerate() {
+                let mut polarity = None;
+                for wire in &w[..wires] {
+                    for i in 0..2 {
+                        let bridge = wire[i][lane];
+                        let front = wire[i + 2][lane];
+                        if !bridge.is_finite() || !front.is_finite() {
+                            return None;
+                        }
+                        if (bridge.to_bits() | front.to_bits()) & 0x7fff_ffff == 0 {
+                            continue;
+                        }
+                        let xor = front.to_bits() ^ bridge.to_bits();
+                        if xor & 0x7fff_ffff != 0 || polarity.is_some_and(|s| s != xor) {
+                            return None;
+                        }
+                        polarity = Some(xor);
+                    }
+                }
+                *sign = polarity.unwrap_or(0);
+            }
+            Some(signs)
+        }).collect();
+        // A common sign across initial chunks permits folding the bridge
+        // once before constructing the front lanes. Zero-weight lanes
+        // impose no polarity constraint.
+        let prefix = signs.first().copied().flatten().map_or(0, |first| {
+            signs.iter().zip(&weights).take_while(|(sign, weight)| {
+                sign.is_some_and(|s| (0..LANES).all(|l| s[l] == first[l] ||
+                    weight[..wires].iter().all(|w| (w[0][l].to_bits() | w[1][l].to_bits()) & 0x7fff_ffff == 0)))
+            }).count()
+        });
+        Self { weights, signs, prefix, wires }
     }
 }
 
@@ -605,19 +641,64 @@ impl ModalBank {
     }
 
     fn process_wires<const W: usize>(&mut self, table: &WireOutputTable, scratch: &mut WireScratch, bridge: &mut [[f32; 3]], front: &mut [[f32; 3]]) {
-        let sums = &mut scratch.0[..bridge.len()];
-        sums.fill([[[0.0; LANES]; 2]; 3]);
+        #[cfg(target_os = "windows")]
+        let tile = 32;
+        #[cfg(not(target_os = "windows"))]
+        let tile = bridge.len().max(1);
         let chunks = &mut self.chunks[..self.n_modes.div_ceil(LANES)];
-        for (chunk, weights) in chunks.iter_mut().zip(&table.weights) {
-            #[cfg(target_arch = "aarch64")]
-            wire_chunk::<W, crate::simd::arm::N>(chunk, weights, sums);
-            #[cfg(not(target_arch = "aarch64"))]
-            wire_chunk::<W, [f32; LANES]>(chunk, weights, sums);
-        }
-        for ((b, a), sums) in bridge.iter_mut().zip(front).zip(sums) {
-            for wire in 0..W {
-                b[wire] += sums[wire][0].iter().sum::<f32>();
-                a[wire] += sums[wire][1].iter().sum::<f32>();
+        // Advance the same oscillator states and accumulate modes in the
+        // original order. Keep the per-sample sums in L1 across mode chunks.
+        for (bridge, front) in bridge.chunks_mut(tile).zip(front.chunks_mut(tile)) {
+            let sums = &mut scratch.0[..bridge.len()];
+            sums.fill([[[0.0; LANES]; 2]; 3]);
+            let prefix = table.prefix.min(chunks.len());
+            let shared = if prefix >= 3 { prefix } else { 0 };
+            if shared > 0 {
+                let signs = table.signs[0].as_ref().unwrap();
+                for (chunk, weights) in chunks[..shared].iter_mut().zip(&table.weights) {
+                    wire_shared::<W, true>(chunk, weights, signs, sums);
+                }
+                // Addition commutes with sign inversion in round-to-nearest,
+                // apart from the sign of a numeric zero. Output rows start at +0.
+                for sample in &mut *sums {
+                    for [bridge, front] in &mut sample[..W] {
+                        for i in 0..LANES {
+                            front[i] = f32::from_bits(bridge[i].to_bits() ^ signs[i]);
+                        }
+                    }
+                }
+            }
+            for (index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(shared) {
+                if let Some(signs) = &table.signs[index] {
+                    wire_shared::<W, false>(chunk, weights, signs, sums);
+                    continue;
+                }
+                #[cfg(target_arch = "aarch64")]
+                wire_chunk::<W, crate::simd::arm::N>(chunk, weights, sums);
+                #[cfg(not(target_arch = "aarch64"))]
+                wire_chunk::<W, [f32; LANES]>(chunk, weights, sums);
+            }
+            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+            let (bridge, front, sums) = {
+                let full = (sums.len() / 8) * 8;
+                for j in (0..full).step_by(8) {
+                    let block: &[WireSums; 8] = (&sums[j..j+8]).try_into().unwrap();
+                    for wire in 0..W {
+                        let b = wire_fold8(block, wire, 0);
+                        let a = wire_fold8(block, wire, 1);
+                        for f in 0..8 {
+                            bridge[j+f][wire] += b[f];
+                            front[j+f][wire] += a[f];
+                        }
+                    }
+                }
+                (&mut bridge[full..], &mut front[full..], &mut sums[full..])
+            };
+            for ((b, a), sums) in bridge.iter_mut().zip(front).zip(sums) {
+                for wire in 0..W {
+                    b[wire] += sums[wire][0].iter().sum::<f32>();
+                    a[wire] += sums[wire][1].iter().sum::<f32>();
+                }
             }
         }
     }
@@ -689,6 +770,111 @@ impl ModalBank {
                 *o += a.iter().sum::<f32>();
             }
         }
+    }
+}
+
+// One AVX2 half at a time leaves room for the poles, states, sign mask
+// and three complex projections. Keep separate non-fused products.
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums]) {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 required at build time. All loads/stores span 8 of 16 lanes.
+    unsafe {
+        for h in [0, 8] {
+            let pr = _mm256_loadu_ps(chunk.pr.as_ptr().add(h));
+            let pi = _mm256_loadu_ps(chunk.pi.as_ptr().add(h));
+            let mut zr = _mm256_loadu_ps(chunk.zr.as_ptr().add(h));
+            let mut zi = _mm256_loadu_ps(chunk.zi.as_ptr().add(h));
+            let mask = _mm256_loadu_ps(signs.as_ptr().add(h).cast());
+            let br: [__m256; W] = std::array::from_fn(|j| _mm256_loadu_ps(weights[j][0].as_ptr().add(h)));
+            let bi: [__m256; W] = std::array::from_fn(|j| _mm256_loadu_ps(weights[j][1].as_ptr().add(h)));
+            for sample in sums.iter_mut() {
+                let r = _mm256_sub_ps(_mm256_mul_ps(pr, zr), _mm256_mul_ps(pi, zi));
+                let i = _mm256_add_ps(_mm256_mul_ps(pr, zi), _mm256_mul_ps(pi, zr));
+                zr = r;
+                zi = i;
+                for j in 0..W {
+                    let v = _mm256_sub_ps(_mm256_mul_ps(br[j], r), _mm256_mul_ps(bi[j], i));
+                    let [b, a] = &mut sample[j];
+                    let b = b.as_mut_ptr().add(h);
+                    let a = a.as_mut_ptr().add(h);
+                    _mm256_storeu_ps(b, _mm256_add_ps(_mm256_loadu_ps(b), v));
+                    if !BRIDGE_ONLY { _mm256_storeu_ps(a, _mm256_add_ps(_mm256_loadu_ps(a), _mm256_xor_ps(v, mask))); }
+                }
+            }
+            _mm256_storeu_ps(chunk.zr.as_mut_ptr().add(h), zr);
+            _mm256_storeu_ps(chunk.zi.as_mut_ptr().add(h), zi);
+        }
+    }
+}
+
+// Preserve the two separate products in each complex projection on NEON
+// and scalar targets. Only table-certified sign bits are shared.
+#[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx2")))]
+#[inline(always)]
+fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(
+    chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums],
+) {
+    #[cfg(target_arch = "aarch64")]
+    type V = crate::simd::arm::N;
+    #[cfg(not(target_arch = "aarch64"))]
+    type V = [f32; LANES];
+    let (mut zr, mut zi) = (V::ld(&chunk.zr), V::ld(&chunk.zi));
+    let (pr, pi) = (V::ld(&chunk.pr), V::ld(&chunk.pi));
+    for sample in sums {
+        let r = pr.mul(zr).sub(pi.mul(zi));
+        let i = pr.mul(zi).add(pi.mul(zr));
+        zr = r;
+        zi = i;
+        for wire in 0..W {
+            let [br, bi, _, _] = &weights[wire];
+            let out = V::ld(br).mul(r).sub(V::ld(bi).mul(i));
+            let [bridge, front] = &mut sample[wire];
+            V::ld(bridge).add(out).st(bridge);
+            if !BRIDGE_ONLY {
+                let mut lanes = [0.0; LANES];
+                out.st(&mut lanes);
+                for l in 0..LANES {
+                    front[l] += f32::from_bits(lanes[l].to_bits() ^ signs[l]);
+                }
+            }
+        }
+    }
+    zr.st(&mut chunk.zr);
+    zi.st(&mut chunk.zi);
+}
+
+// Transpose across eight frames so each lane retains the scalar fold order.
+#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn wire_fold8(s: &[WireSums; 8], wire: usize, end: usize) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 required at build time. Both halves lie within 16 lanes.
+    unsafe {
+        let mut out = _mm256_set1_ps(-0.0);
+        for h in [0, 8] {
+            let y: [__m256; 8] = std::array::from_fn(|j| _mm256_loadu_ps(s[j][wire][end].as_ptr().add(h)));
+            let mut col = [_mm256_setzero_ps(); 8];
+            for k in [0,4] {
+                let a = _mm256_unpacklo_ps(y[k], y[k+1]);
+                let b = _mm256_unpacklo_ps(y[k+2], y[k+3]);
+                let c = _mm256_unpackhi_ps(y[k], y[k+1]);
+                let d = _mm256_unpackhi_ps(y[k+2], y[k+3]);
+                col[k] = _mm256_shuffle_ps::<0x44>(a,b);
+                col[k+1] = _mm256_shuffle_ps::<0xee>(a,b);
+                col[k+2] = _mm256_shuffle_ps::<0x44>(c,d);
+                col[k+3] = _mm256_shuffle_ps::<0xee>(c,d);
+            }
+            for k in 0..4 {
+                out = _mm256_add_ps(out, _mm256_permute2f128_ps::<0x20>(col[k], col[k+4]));
+            }
+            for k in 0..4 {
+                out = _mm256_add_ps(out, _mm256_permute2f128_ps::<0x31>(col[k], col[k+4]));
+            }
+        }
+        let mut result = [0.0; 8];
+        _mm256_storeu_ps(result.as_mut_ptr(), out);
+        result
     }
 }
 

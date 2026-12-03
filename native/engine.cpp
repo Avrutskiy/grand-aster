@@ -1,16 +1,17 @@
 #include "instrument.hpp"
 #include "mechanics.hpp"
 #include "transfer.hpp"
-#include "convolve.hpp"
 #ifdef _WIN32
 #include "win_workers.hpp"
 #include "win_pickup.hpp"
+#include "win_projection.hpp"
 #else
 #include "priority.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #endif
+#include "convolve.hpp"
 #include <atomic>
 #include <mutex>
 #include <semaphore>
@@ -18,6 +19,10 @@
 #include <thread>
 #include <cstring>
 #include <stdexcept>
+#if defined(__APPLE__) && defined(PERIODIC)
+#define ASTER_MAC_PERIODIC_WORKERS
+#include <optional>
+#endif
 namespace poly {
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
@@ -36,6 +41,8 @@ constexpr int shift = 32;
 struct Slot {
 #ifdef _WIN32
     std::atomic<int> finishedOutputs{0};
+#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+    bool ordinaryWorkers = false;
 #endif
     int64_t clock = 0;
     Cmd cmds[256];
@@ -61,19 +68,32 @@ struct Slot {
 struct Controls {
     Config c;
     Music inverse;
+#ifdef _WIN32
+    BlockWorker worker;
+#endif
+    static constexpr int lossSize = N / H * triangleSize;
     Vec matrix, all;
     double l[66]{}, old[66]{};
     bool held[128]{}, pedal = false, headUp[3]{true, true, true};
     double ramp[3][512][2]{}, base[3]{};
     int key(int j) const { return c.heads == 1 ? 64 : (j == 0 ? 40 : j == 1 ? 64 : 76); }
     double upper;
-    Controls(Config cfg) : c(cfg), inverse(c.heads, N), matrix(NM), all(NM) {
+    Controls(Config cfg, bool live)
+        : c(cfg), inverse(c.heads, N)
+#ifdef _WIN32
+          , worker(live)
+#endif
+          , matrix(lossSize), all(lossSize)
+    {
+#ifndef _WIN32
+        (void)live;
+#endif
         upper = .0015 + std::sqrt(c.mass * gravity / lifter_stiffness);
         for (auto &x : base)
             x = upper;
         for (int j = 0; j < 66; ++j)
-            for (int a = 0; a < NM; ++a)
-                all[a] += c.loss[j * NM + a];
+            for (int a = 0; a < lossSize; ++a)
+                all[a] += c.loss[j * lossSize + a];
     }
     void refresh(Slot &dst, int pos, bool initial) {
         double val[66];
@@ -96,17 +116,26 @@ struct Controls {
                 common = x;
             votes += x == common ? 1 : -1;
         }
-        for (int i = 0; i < NM; ++i)
-            matrix[i] = c.rest[i] + common * all[i];
-        for (int j = 0; j < 66; ++j)
-            if (val[j] != common) {
-                auto z = c.loss + j * NM;
-                double a = val[j] - common;
-                for (int i = 0; i < NM; ++i)
+        auto factor = [&](int from, int to) {
+            const int begin = from / H * triangleSize, end = to / H * triangleSize;
+            for (int i = begin; i < end; ++i)
+                matrix[i] = c.rest[i] + common * all[i];
+            for (int j = 0; j < 66; ++j) {
+                if (val[j] == common)
+                    continue;
+                auto z = c.loss + j * lossSize;
+                const double a = val[j] - common;
+                for (int i = begin; i < end; ++i)
                     matrix[i] += a * z[i];
             }
-        if (inverse.refresh(matrix.data()))
-            throw std::runtime_error("loss");
+            if (inverse.refreshPacked(matrix.data(), from, to))
+                throw std::runtime_error("loss");
+        };
+#ifdef _WIN32
+        worker.run([&] { factor(N / 2, N); }, [&] { factor(0, N / 2); });
+#else
+        factor(0, N);
+#endif
         dst.delta.swap(inverse.delta);
         dst.change = pos;
     }
@@ -178,7 +207,7 @@ struct Pipeline {
     void *source;
     Generate generate;
     bool live;
-    // The live adapter queues four blocks. Keep spare capacity for warm-up.
+    // The live ring has spare capacity for the four-block Mac adapter.
     std::vector<Slot> slots;
     Controls control;
     Music mech;
@@ -190,6 +219,13 @@ struct Pipeline {
     Vec overlap;
 #ifdef _WIN32
     std::unique_ptr<Pickup> pickup;
+    BlockWorker correctionWorker, projectionWorker;
+    DriveProjection driveProjection{c.p, N, c.drive};
+    std::vector<ForceRow> forceRows;
+    std::vector<int> projectionPanels;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    static constexpr int forceBandRows = 32;
+    std::vector<std::array<int, 2>> forceBands;
 #endif
     std::vector<float> drive32, mic32, project32, acc32, radiate32;
     // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
@@ -209,6 +245,27 @@ struct Pipeline {
                           out.data());
             folded.insert(folded.end(), out.begin(), out.end());
         }
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (c.p == 472) {
+            static_assert(B % forceBandRows == 0);
+            for (size_t start = 0; start < folded.size(); start += forceBandRows * span) {
+                int first = span, end = 0;
+                for (int r = 0; r < forceBandRows; ++r) {
+                    const float *row = folded.data() + start + r * span;
+                    int lo = 0, hi = span;
+                    while (lo < hi && row[lo] == 0.f)
+                        ++lo;
+                    if (lo == hi)
+                        continue;
+                    while (row[hi - 1] == 0.f)
+                        --hi;
+                    first = std::min(first, lo);
+                    end = std::max(end, hi);
+                }
+                forceBands.push_back({std::min(first, end), end});
+            }
+        }
+#endif
     }
     std::thread workers[stages];
     dispatch_semaphore_t work[stages], lossReady;
@@ -220,9 +277,13 @@ struct Pipeline {
 #endif
     int64_t nextIn = 0, nextOut = 0;
     Pipeline(Config cfg, void *src, Generate gen, bool realtime)
-        : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c),
+        : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c, live),
           mech(c.heads, N), filter(c.p, c.impulses), window(384 * c.p), packed(B * c.p), drives(N * c.p), active(c.p),
-          overlap((B + c.off + c.len) * 2) {
+          overlap((B + c.off + c.len) * 2)
+#ifdef _WIN32
+          , correctionWorker(live), projectionWorker(live)
+#endif
+    {
         cached.reserve(c.p);
         compactForce.resize(B * c.p);
         compactDrive.resize(N * c.p);
@@ -235,6 +296,22 @@ struct Pipeline {
         pickup = std::make_unique<Pickup>(mic32.data(), c.len);
 #endif
         prepare_fold();
+#ifdef _WIN32
+        projectionPanels.resize(c.p + 1);
+        for (int depth = 40; depth <= c.p; ++depth)
+            projectionPanels[depth] = sequentialProductPanel(B / 2, N, depth);
+        if (sequentialProductPanel(B, c.p, span) == span) {
+            forceRows.reserve(folded.size() / span);
+            for (size_t row = 0; row < folded.size(); row += span) {
+                int first = 0, end = span;
+                while (first < end && folded[row + first] == 0.f)
+                    ++first;
+                while (end > first && folded[row + end - 1] == 0.f)
+                    --end;
+                forceRows.push_back({first, end});
+            }
+        }
+#endif
         for (auto &x : slots)
             x.init(c);
         for (auto &w : work)
@@ -276,9 +353,37 @@ struct Pipeline {
         std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
         std::copy_n(x.raw.data(), B * p, window.data() + (B + shift) * p);
         const int64_t phase = i ? 1 + (i - 1) % 45 : 0;
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, p, span, 1.f,
-                    folded.data() + phase * B * span, span, window.data() + (B - 32) * p, p, 0.f,
-                    x.force.data(), p);
+#ifdef _WIN32
+        if (!forceRows.empty()) {
+            for (int t = 0; t < B; ++t) {
+                const auto row = phase * B + t;
+                forceRows[row].convert(folded.data() + row * span,
+                                       window.data() + (B - 32) * p, p, x.force.data() + t * p);
+            }
+        } else
+#elif defined(__APPLE__) && defined(__aarch64__)
+        if (!forceBands.empty()) {
+            // Keep the original port layout, FIR sample order, and Accelerate
+            // SGEMM. Each band omits only columns zero in all of its rows.
+            for (int t = 0; t < B; t += forceBandRows) {
+                const auto row = phase * B + t;
+                const auto [first, end] = forceBands[row / forceBandRows];
+                float *out = x.force.data() + t * p;
+                if (first == end) {
+                    std::fill_n(out, forceBandRows * p, 0.f);
+                    continue;
+                }
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, forceBandRows, p,
+                            end - first, 1.f, folded.data() + row * span + first, span,
+                            window.data() + (B - 32 + first) * p, p, 0.f, out, p);
+            }
+        } else
+#endif
+        {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, p, span, 1.f,
+                        folded.data() + phase * B * span, span, window.data() + (B - 32) * p, p,
+                        0.f, x.force.data(), p);
+        }
         if (!i && shift)
             std::fill_n(x.force.data(), shift * p, 0.f);
         // Keep the converter's float output. Scan it once in memory order
@@ -287,6 +392,9 @@ struct Pipeline {
         for (int t = 0; t < B; t++)
             for (int j = 0; j < p; j++)
                 x.nonzero[j] |= unsigned(x.force[t * p + j] != 0.f);
+        // Correction reads only force and nonzero. Its FFTs can run while
+        // projection builds the modal drive in this same slot.
+        dispatch_semaphore_signal(work[4]);
         int count = 0;
         for (int j = 0; j < p; j++)
             if (x.nonzero[j])
@@ -300,10 +408,22 @@ struct Pipeline {
             int width = p;
             // Exclude only exactly zero columns. Keep the port order and
             // reuse packed drive rows until the sounding port set changes.
+#ifdef _WIN32
+            const int depth = count < p / 2 ? count : p;
+            const int kc = projectionPanels[depth];
+            const bool compact = count < (kc ? p : p / 2);
+            if (compact) {
+#else
             if (count < p / 2) {
+#endif
                 width = count;
-                if (int(cached.size()) != count ||
-                    !std::equal(cached.begin(), cached.end(), active.begin())) {
+#ifdef _WIN32
+                const bool packDrive = !kc;
+#else
+                constexpr bool packDrive = true;
+#endif
+                if (packDrive && (int(cached.size()) != count ||
+                                  !std::equal(cached.begin(), cached.end(), active.begin()))) {
                     cached.resize(count);
                     for (int j = 0; j < count; j++) {
                         cached[j] = active[j];
@@ -314,10 +434,24 @@ struct Pipeline {
                     for (int j = 0; j < count; j++)
                         compactForce[t * count + j] = force[t * p + active[j]];
                 force = compactForce.data();
-                drive = compactDrive.data();
+                if (packDrive)
+                    drive = compactDrive.data();
             }
+#ifdef _WIN32
+            auto projectRows = [&](int from) {
+                if (kc)
+                    driveProjection.grouped(force + from * width, active.data(), width, depth, kc,
+                                            B / 2, project32.data() + from * N);
+                else
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B / 2, N, width, 1.f,
+                                force + from * width, width, drive, N, 0.f,
+                                project32.data() + from * N, N);
+            };
+            projectionWorker.run([&] { projectRows(B / 2); }, [&] { projectRows(0); });
+#else
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, width, 1., force, width,
                         drive, N, 0., project32.data(), N);
+#endif
             std::copy_n(project32.data(), B * N, x.acc.data());
             return;
         }
@@ -371,7 +505,19 @@ struct Pipeline {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
 #endif
+#ifdef ASTER_MAC_PERIODIC_WORKERS
+        std::optional<AudioPolicy> prio;
+#ifndef ASTER_VST
+        if (live)
+            prio.emplace();
+#endif
+#else
         AudioPolicy prio(live);
+#endif
+#ifdef _WIN32
+        if (live && stage == 3)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
         for (int64_t i = 0;; i++) {
             dispatch_semaphore_wait(work[stage], DISPATCH_TIME_FOREVER);
             if (stage == 3)
@@ -379,6 +525,16 @@ struct Pipeline {
             if (stop)
                 return;
             auto &x = at(i);
+#ifdef ASTER_MAC_PERIODIC_WORKERS
+            // Queued blocks retain the scheduling policy of their submission.
+            const bool periodic = live && !x.ordinaryWorkers;
+            if (periodic != prio.has_value()) {
+                if (periodic)
+                    prio.emplace();
+                else
+                    prio.reset();
+            }
+#endif
             auto start = Clock::now();
             try {
                 switch (stage) {
@@ -419,7 +575,11 @@ struct Pipeline {
 #endif
                         filter.clear();
                     }
-                    filter.step(i, x.force.data(), x.nonzero.data(), x.corr);
+                    filter.step(i, x.force.data(), x.nonzero.data(), x.corr
+#ifdef _WIN32
+                                , correctionWorker
+#endif
+                    );
                     break;
 #ifdef _WIN32
                 case 5:
@@ -444,7 +604,6 @@ struct Pipeline {
                 break;
             case 2:
                 dispatch_semaphore_signal(work[3]);
-                dispatch_semaphore_signal(work[4]);
                 break;
             case 3:
                 dispatch_semaphore_signal(work[5]);
@@ -475,7 +634,11 @@ struct Pipeline {
             }
         }
     }
+#if defined(__APPLE__)
+    int submit(const Cmd *cmds, int count, int64_t clock = -1, [[maybe_unused]] bool ordinaryWorkers = false) {
+#else
     int submit(const Cmd *cmds, int count, int64_t clock = -1) {
+#endif
         if (stop || count < 0 || count > 256 || (count && !cmds))
             return -1;
         int reset = -1;
@@ -500,6 +663,8 @@ struct Pipeline {
         auto &x = at(nextIn++);
 #ifdef _WIN32
         x.finishedOutputs.store(0);
+#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+        x.ordinaryWorkers = ordinaryWorkers;
 #endif
         x.clock = clock < 0 ? nextIn - 1 : clock;
         x.ready.store(false);
@@ -570,7 +735,11 @@ static Pipeline *poly_create(Config *c, void *src, Generate gen, bool realtime) 
             },
             realtime);
         for (int j = 0; j < 8; ++j)
+#if defined(__APPLE__) && defined(ASTER_VST)
+            warm->submit(nullptr, 0, -1, true);
+#else
             warm->submit(nullptr, 0);
+#endif
         double out[256];
         auto deadline = Clock::now() + std::chrono::seconds(10);
         while (warm->nextOut < 8) {
@@ -622,6 +791,15 @@ struct Bank {
         storage.push_back(data);
         return data->data();
     }
+    // Keep a single shared copy of the consumed triangle after verifying the asset.
+    const double *loadLoss(const char *name, size_t count, const char *expected) {
+        const auto *values = load<double>(name, count, expected);
+        const int groups = int(count / (H * H));
+        auto packed = std::make_shared<Vec>(size_t(groups) * triangleSize);
+        packLossTriangle(values, packed->data(), groups);
+        storage.back() = packed;
+        return packed->data();
+    }
 #include "bank.inc"
     explicit Bank(const std::filesystem::path &path) : dir(path) {}
 };
@@ -661,6 +839,11 @@ int Instrument::read(double *out, Timing *t) { return out ? impl->pipeline->read
 int Instrument::submitAt(const Cmd *e, int n, int64_t block) {
     return impl->pipeline->submit(e, n, block);
 }
+#if defined(__APPLE__)
+int Instrument::submitAt(const Cmd *e, int n, int64_t block, bool ordinaryWorkers) {
+    return impl->pipeline->submit(e, n, block, ordinaryWorkers);
+}
+#endif
 int Instrument::readRaw(double *out) { return out ? impl->pipeline->read(out, nullptr, true) : -1; }
 int64_t Instrument::written() const { return impl->pipeline->nextIn; }
 int64_t Instrument::consumed() const { return impl->pipeline->nextOut; }

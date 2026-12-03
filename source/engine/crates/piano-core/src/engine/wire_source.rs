@@ -10,6 +10,9 @@ use crate::params::PianoModel;
 // than rendering the wires on the source thread. Keep helpers for dense runs.
 const PARALLEL_MIN_VOICES: usize = 24;
 
+// Full-speed key releases and the 0.2 pedal release are the two fixed impulses.
+pub(super) type DamperKicks = [Vec<crate::complex::C64>; 2];
+
 pub struct WireSource {
     engine: Engine,
     bridge: Vec<Vec<[f32; 3]>>,
@@ -18,6 +21,7 @@ pub struct WireSource {
     frames: usize,
     parallel_launch: bool,
     rendered: [bool; 88],
+    damper_impulses: Vec<DamperKicks>,
 }
 
 impl WireSource {
@@ -86,7 +90,30 @@ impl WireSource {
             voice.release_acoustic_buffers();
         }
 
+        // The private engine holds this model for the source lifetime. Keep
+        // the complete f64 impulse response for both speeds, including every
+        // original multiply and divide before modal-state rounding.
+        let damper_impulses = {
+            let _denormals = DenormalGuard::new();
+            let noise = engine.live.noise;
+            let law = engine.live.damper;
+            engine.inst.table.notes().iter().map(|nm| {
+                [1.0, 0.2].map(|speed| {
+                    let impulse = noise.damper_mass * noise.damper_speed * speed;
+                    let mut deltas = Vec::new();
+                    if nm.has_damper && impulse != 0.0 {
+                        crate::voice::Voice::damper_deltas(
+                            nm, impulse, law.position, law.width, noise.damper_landing, nm.modes.len(),
+                            |_, values| deltas.extend_from_slice(values),
+                        );
+                    }
+                    deltas
+                })
+            }).collect()
+        };
+
         Ok(Self {
+            damper_impulses,
             scratch: (0..if workers == 1 { 1 } else { engine.voices.len() })
                 .map(|_| WireScratch::new(max_block.min(SUB_BLOCK)))
                 .collect(),
@@ -114,15 +141,20 @@ impl WireSource {
                     | Event::AllNotesOff
             )));
         let _denormals = DenormalGuard::new();
-        self.frames = frames;
-        self.rendered.fill(false);
-        for key in self.bridge.iter_mut().chain(&mut self.front) {
-            key[..frames].fill([0.0; 3]);
+        // Only previously rendered rows can contain force. Clear their full
+        // old length, including the tail when this call is shorter.
+        for (i, rendered) in self.rendered.iter_mut().enumerate() {
+            if *rendered {
+                self.bridge[i][..self.frames].fill([0.0; 3]);
+                self.front[i][..self.frames].fill([0.0; 3]);
+                *rendered = false;
+            }
         }
+        self.frames = frames;
         let mut event_index = 0;
         for start in (0..frames).step_by(SUB_BLOCK) {
             let end = (start + SUB_BLOCK).min(frames);
-            self.engine.update_dampers(end - start);
+            self.engine.update_dampers_with(end - start, Some(&self.damper_impulses));
             let mut position = start;
             while let Some(event) = events.get(event_index).filter(|e| (e.frame as usize) < end) {
                 let frame = event.frame as usize;

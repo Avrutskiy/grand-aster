@@ -1398,6 +1398,10 @@ impl Engine {
 
     /// Moves every damper towards its target contact and sets the decay.
     fn update_dampers(&mut self, len: usize) {
+        self.update_dampers_with(len, None)
+    }
+
+    fn update_dampers_with(&mut self, len: usize, wire: Option<&[wire_source::DamperKicks]>) {
         let law = self.live.damper;
         let dt = len as f64 / self.cfg.sample_rate;
         let pedal = law.pedal_engagement(self.sustain);
@@ -1412,10 +1416,37 @@ impl Engine {
             if v.engagement < 0.05 && e >= 0.05 {
                 let noise = self.live.noise;
                 let impulse = noise.damper_mass * noise.damper_speed * v.damper_speed;
-                v.damper_kick(nm, impulse, law.position, law.width, noise.damper_landing);
+                let cached = wire.and_then(|tables| {
+                    let kicks = &tables[(v.note - 21) as usize];
+                    if v.bank.is_empty() {
+                        None
+                    } else if v.damper_speed == 1.0 {
+                        Some(&kicks[0])
+                    } else if v.damper_speed == 0.2 {
+                        Some(&kicks[1])
+                    } else {
+                        None
+                    }
+                });
+                if let Some(deltas) = cached {
+                    if impulse != 0.0 {
+                        v.apply_wire_kick(nm, deltas);
+                    }
+                } else {
+                    v.damper_kick(nm, impulse, law.position, law.width, noise.damper_landing);
+                }
             }
             v.engagement = e;
-            v.set_damper_rate(nm.damper_rate(&self.live, v.engagement));
+            let rate = nm.damper_rate(&self.live, v.engagement);
+            if wire.is_some() {
+                v.bank.set_damping(rate as f32);
+            } else {
+                v.set_damper_rate(rate);
+            }
+        }
+        // The capture source reads primary string forces exclusively.
+        if wire.is_some() {
+            return;
         }
         // The strings at rest soak up less of the board's vibration while
         // the pedal lifts their dampers (Soundboard::load_strings,

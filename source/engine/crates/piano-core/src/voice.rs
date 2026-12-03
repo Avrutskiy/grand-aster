@@ -846,18 +846,36 @@ impl Voice {
         if impulse == 0.0 {
             return;
         }
-        let np = &nm.params;
-        let n = nm.n_osc;
-        let ns = np.strings;
-        let modal_mass = np.mu * np.length / 2.0;
         // Partials dropped once silent ring again under the felt.
         if !self.bank.is_empty() && self.bank.len() < nm.modes.len() {
             self.bank.set_active_len(nm.modes.len());
         }
         // A listening string only runs its sympathetic bank.
         let bank = if self.bank.is_empty() { &mut self.sym } else { &mut self.bank };
+        Self::damper_deltas(nm, impulse, position, width, landing, bank.len(), |start, values| {
+            for (m, d) in values.iter().enumerate() {
+                let (re, im) = bank.state(start + m);
+                bank.set_state(start + m, re + d.re, im + d.im);
+            }
+        });
+    }
+
+    pub(crate) fn apply_wire_kick(&mut self, nm: &NoteModel, deltas: &[C64]) {
+        self.bank.set_active_len(nm.modes.len());
+        for (i, d) in deltas.iter().enumerate() {
+            let (re, im) = self.bank.state(i);
+            self.bank.set_state(i, re + d.re, im + d.im);
+        }
+    }
+
+    pub(crate) fn damper_deltas(nm: &NoteModel, impulse: f64, position: f64, width: f64, landing: f64,
+                                count: usize, mut output: impl FnMut(usize, &[C64])) {
+        let np = &nm.params;
+        let n = nm.n_osc;
+        let ns = np.strings;
+        let modal_mass = np.mu * np.length / 2.0;
         for (ki, cl) in nm.clusters.iter().take(nm.n_partials).enumerate() {
-            if (ki + 1) * n > bank.len() {
+            if (ki + 1) * n > count {
                 break;
             }
             let k = (ki + 1) as f64;
@@ -871,10 +889,7 @@ impl Voice {
             let mut zeta = [C64::ZERO; MAX_OSC];
             zeta[..ns].fill(dz);
             let dc = cl.to_modes(&zeta);
-            for (m, d) in dc.iter().enumerate().take(n) {
-                let (re, im) = bank.state(ki * n + m);
-                bank.set_state(ki * n + m, re + d.re, im + d.im);
-            }
+            output(ki * n, &dc[..n]);
         }
     }
 

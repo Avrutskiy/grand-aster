@@ -191,7 +191,7 @@ class Adapter {
         level = -1;
     }
     bool render(Inbox &input, float *left, float *right, unsigned frames, double gain,
-                bool offline = false) {
+                bool offline = false, [[maybe_unused]] bool paced = true) {
         input.collect(host);
         if (level < 0)
             level = gain;
@@ -247,7 +247,11 @@ class Adapter {
             // the time between callbacks without increasing output delay.
             if (nextNative / 128 != native / 128) {
                 bool run = count || quiet < quietLimit;
+#if defined(__APPLE__)
+                if (run && piano.submitAt(batch, count, native / 128, offline || !paced) != 1)
+#else
                 if (run && piano.submitAt(batch, count, native / 128) != 1)
+#endif
                     return false;
                 scheduled[(native % lead) / 128] = run;
                 count = 0;

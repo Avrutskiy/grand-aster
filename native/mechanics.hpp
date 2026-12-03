@@ -5,6 +5,7 @@
 #endif
 #include <vector>
 // Moving E4 damper. Upward displacement is positive throughout.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -44,8 +45,46 @@ Contact contact(Dual compression, Dual relative_speed, double stiffness, double 
 }
 
 constexpr int G = 64;
+constexpr int triangleSize = G * (G + 1) / 2;
+
+void packLossTriangle(const double *matrix, double *triangle, int groups) {
+    for (int b = 0; b < groups; ++b, matrix += G * G)
+        for (int row = 0; row < G; ++row) {
+            std::copy_n(matrix + row * G + row, G - row, triangle);
+            triangle += G - row;
+        }
+}
 constexpr double h = 1. / 48000;
 using Vec = std::vector<double>;
+
+#ifdef _WIN32
+// Match the MSVC AVX2 row dot: two 8-lane FMA accumulators,
+// followed by horizontal additions within each 128-bit half.
+void applyLoss(const float *matrix, const float *rhs, float *term) {
+    for (int j = 0; j < G; j += 4) {
+        const auto *row = matrix + j * G;
+        auto a0 = _mm256_setzero_ps(), b0 = a0, c0 = a0, d0 = a0;
+        auto a1 = a0, b1 = a0, c1 = a0, d1 = a0;
+        for (int k = 0; k < G; k += 16) {
+            const auto v0 = _mm256_loadu_ps(rhs + k);
+            const auto v1 = _mm256_loadu_ps(rhs + k + 8);
+            a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + k), a0);
+            b0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + G + k), b0);
+            c0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + 2 * G + k), c0);
+            d0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(row + 3 * G + k), d0);
+            a1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + k + 8), a1);
+            b1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + G + k + 8), b1);
+            c1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + 2 * G + k + 8), c1);
+            d1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(row + 3 * G + k + 8), d1);
+        }
+        const auto ab = _mm256_hadd_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(b0, b1));
+        const auto cd = _mm256_hadd_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(d0, d1));
+        const auto sums = _mm256_hadd_ps(ab, cd);
+        _mm_storeu_ps(term + j, _mm_add_ps(_mm256_castps256_ps128(sums),
+                                          _mm256_extractf128_ps(sums, 1)));
+    }
+}
+#endif
 
 double dot(const double *x, const double *y, int n) {
     double val = 0;
@@ -64,13 +103,16 @@ struct Music {
     Music(int heads_, int n_) : heads(heads_), n(n_), R(n * G), q(n), v(n) {
         std::fill_n(height, 3, lifted_clearance);
     }
-    int refresh(const double *d) {
-        for (int i = 0; i < n * G; ++i)
-            R[i] = .5 * h * d[i];
-        for (int b = 0; b < n; b += G) {
+    int refreshPacked(const double *triangle, int begin, int end) {
+        for (int b = begin; b < end; b += G) {
             auto a = R.data() + b * G;
-            for (int j = 0; j < G; ++j)
-                a[j * G + j] += 1.;
+            // Both lower-triangle solvers view this storage in column-major order.
+            const double *values = triangle + b / G * triangleSize;
+            for (int row = 0; row < G; ++row) {
+                for (int col = row; col < G; ++col)
+                    a[row * G + col] = .5 * h * *values++;
+                a[row * G + row] += 1.;
+            }
 #ifdef _WIN32
             using Block = Eigen::Matrix<double, G, G>;
             Eigen::Map<Block> matrix(a);
@@ -92,7 +134,7 @@ struct Music {
                 for (int j = 0; j < i; ++j)
                     a[i * G + j] = a[j * G + i];
         }
-        for (int i = 0; i < n; ++i)
+        for (int i = begin; i < end; ++i)
             for (int j = 0; j < G; ++j)
                 delta[i * G + j] = float(R[i * G + j] - (i % G == j));
         return 0;
@@ -138,6 +180,9 @@ static int music_block(Music *x, int count, double mass, const double *k, const 
             float reduced[G], term[G];
             for (int j = 0; j < G; ++j)
                 reduced[j] = rhs[j];
+#ifdef _WIN32
+            applyLoss(x->delta.data() + b * G, reduced, term);
+#else
             for (int j = 0; j < G; ++j) {
                 auto row = x->delta.data() + (b + j) * G;
                 float sum = 0.f;
@@ -146,6 +191,7 @@ static int music_block(Music *x, int count, double mass, const double *k, const 
                     sum += row[l] * reduced[l];
                 term[j] = sum;
             }
+#endif
             for (int j = 0; j < G; ++j)
                 mid[j] = rhs[j] + term[j];
             for (int j = 0; j < G; ++j) {

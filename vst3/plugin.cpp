@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <intrin.h>
 #else
+#include <chrono>
 #include <dlfcn.h>
 #endif
 
@@ -78,11 +79,47 @@ class Controller final : public EditController, public IMidiMapping {
     }
 };
 
+#ifdef __APPLE__
+// Realtime mode is also used by scanners and by hosts rendering ahead.
+// Observe the interval outside the plugin as well as the callback cadence.
+struct CallbackPacing {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point previousEntry{}, previousReturn{};
+    double previousPeriod = 0;
+    int score = 0;
+    bool paced = false;
+
+    bool observe(Clock::time_point entry, int frames, double rate, bool realtime) {
+        if (!realtime) {
+            *this = {};
+            return false;
+        }
+        if (previousPeriod > 0) {
+            const double interval = std::chrono::duration<double>(entry - previousEntry).count();
+            const double gap = std::chrono::duration<double>(entry - previousReturn).count();
+            const bool regular = interval >= .65 * previousPeriod &&
+                                 interval <= 1.6 * previousPeriod && gap >= previousPeriod / 32;
+            score = std::clamp(score + (regular ? 1 : -1), 0, 6);
+            if (score >= 3)
+                paced = true;
+            else if (score == 0)
+                paced = false;
+        }
+        previousEntry = entry;
+        previousPeriod = frames / rate;
+        return paced;
+    }
+};
+#endif
+
 class Piano final : public AudioEffect {
     aster::Inbox input;
     std::unique_ptr<aster::Adapter> piano;
     double rate = 0;
     std::atomic<double> level{defaultLevel};
+#ifdef __APPLE__
+    CallbackPacing pacing;
+#endif
 
   public:
     Piano() { setControllerClass(controllerID); }
@@ -100,6 +137,9 @@ class Piano final : public AudioEffect {
         return !ins && outs == 1 && out && *out == SpeakerArr::kStereo ? kResultOk : kResultFalse;
     }
     tresult PLUGIN_API setActive(TBool active) override {
+#ifdef __APPLE__
+        pacing = {};
+#endif
         if (active) {
 #ifdef _WIN32
             int cpu[4]{};
@@ -127,6 +167,9 @@ class Piano final : public AudioEffect {
         return AudioEffect::setActive(active);
     }
     tresult PLUGIN_API setProcessing(TBool on) override {
+#ifdef __APPLE__
+        pacing = {};
+#endif
         if (!on && piano) {
             input.clear();
             piano->reset();
@@ -152,6 +195,9 @@ class Piano final : public AudioEffect {
                                                                              : kResultFalse;
     }
     tresult PLUGIN_API process(ProcessData &d) override {
+#ifdef __APPLE__
+        const auto entry = CallbackPacing::Clock::now();
+#endif
         if (auto *changes = d.inputParameterChanges) {
             for (int32 j = 0; j < changes->getParameterCount(); ++j) {
                 auto *q = changes->getParameterData(j);
@@ -202,7 +248,15 @@ class Piano final : public AudioEffect {
             return kResultFalse;
         d.outputs[0].silenceFlags = 0;
         double gain = std::pow(10., (level.load() * 72. - 60.) / 20.);
-        if (piano->render(input, out[0], out[1], d.numSamples, gain, d.processMode != kRealtime))
+        const bool offline = d.processMode != kRealtime;
+#ifdef __APPLE__
+        const bool paced = pacing.observe(entry, d.numSamples, rate, !offline);
+        const bool ok = piano->render(input, out[0], out[1], d.numSamples, gain, offline, paced);
+        pacing.previousReturn = CallbackPacing::Clock::now();
+#else
+        const bool ok = piano->render(input, out[0], out[1], d.numSamples, gain, offline);
+#endif
+        if (ok)
             return kResultOk;
         std::fill_n(out[0], d.numSamples, 0.f);
         std::fill_n(out[1], d.numSamples, 0.f);
@@ -214,8 +268,8 @@ class Piano final : public AudioEffect {
 } // namespace
 BEGIN_FACTORY_DEF("Avrutskiy", "https://github.com/Avrutskiy/grand-aster", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(processorID), PClassInfo::kManyInstances, kVstAudioEffectClass,
-           "Grand Aster", 0, "Instrument|Piano", "0.1.0-rc.4", kVstVersionString, Piano::create)
+           "Grand Aster", 0, "Instrument|Piano", "0.1.0-rc.5", kVstVersionString, Piano::create)
 DEF_CLASS2(INLINE_UID_FROM_FUID(controllerID), PClassInfo::kManyInstances,
-           kVstComponentControllerClass, "Grand Aster Controller", 0, "", "0.1.0-rc.4",
+           kVstComponentControllerClass, "Grand Aster Controller", 0, "", "0.1.0-rc.5",
            kVstVersionString, Controller::create)
 END_FACTORY

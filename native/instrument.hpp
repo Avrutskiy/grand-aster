@@ -25,6 +25,9 @@ class Instrument {
     // Live adapter supplies the absolute block clock across silent gaps
     // and applies its own sample-accurate output mute.
     int submitAt(const Cmd *, int, int64_t block);
+#if defined(__APPLE__)
+    int submitAt(const Cmd *, int, int64_t block, bool ordinaryWorkers);
+#endif
     int readRaw(double *);
     int64_t written() const;
     int64_t consumed() const;
