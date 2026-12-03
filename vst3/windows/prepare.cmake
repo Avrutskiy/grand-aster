@@ -13,7 +13,7 @@ endforeach()
 # download without .git. The shared checkout is never modified.
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${root}/build"
-        "${GIT_EXECUTABLE}" apply --no-index --whitespace=nowarn "${CMAKE_CURRENT_LIST_DIR}/qualified-source.patch"
+        "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --no-index --whitespace=nowarn "${CMAKE_CURRENT_LIST_DIR}/qualified-source.patch"
     WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
 foreach(line IN LISTS inputs)
     string(SUBSTRING "${line}" 0 64 expected)
