@@ -24,3 +24,17 @@ jobs:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.ps1
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev libssl-dev
+      - run: rustup update stable && rustup default stable
+      - run: ./vst3/build.sh --package

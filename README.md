@@ -21,6 +21,8 @@ tar -xf "$HOME\Downloads\Grand-Aster-0.1.0-rc.6-Windows-x64-VST3-preview.tar.gz"
 
 Copy the entire `GrandAster.vst3` folder to `%LOCALAPPDATA%\Programs\Common\VST3`. Create the folder if needed. The Windows preview is unsigned. On an Intel i7-9750H the corrected RC6 rendered a 142-second score faster than real time. Paced playback occasionally missed a deadline. Use offline export if playback breaks up. The instrument uses the CPU and needs no GPU.
 
+On Linux, choose the VST3 for your host’s architecture. The build targets x86-64 and ARM64, including x86-64 processors without AVX2. Copy the complete `GrandAster.vst3` directory to `~/.vst3/` or to a VST3 search path in your DAW. If you have a preview archive, extract it there with `tar -xzf`. The supplied previews require glibc 2.35 or later, a C++ runtime providing `GLIBCXX_3.4.29`, and OpenSSL 3. Native Linux DAW playback and timing still need verification.
+
 Reopen the host and rescan plugins if needed. In REAPER, insert **VST3i Grand Aster** or **AUi Grand Aster** on a track. Drop in a MIDI file, or arm the track, enable input monitoring and select your keyboard.
 
 ## Play
@@ -36,7 +38,7 @@ In GarageBand, create a software instrument track. Open Smart Controls, expand P
 | All Sound Off (CC120) | Silences the piano and clears sustain. |
 | Output gain | Adjusts both channels from −60 to +12 dB. The default is −8 dB. The host saves this setting with the project. |
 
-The plugin uses the host’s parameter view, MIDI input and audio device. On Mac it reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. Windows reports 22 ms at 48 kHz and about 22.7 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
+The plugin uses the host’s parameter view, MIDI input and audio device. On Mac it reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. Windows and Linux report 22 ms at 48 kHz and about 22.7 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
 
 ## How the piano works
 
@@ -63,7 +65,14 @@ auval -v aumu GAst Avrt -oop
 
 Install Git, CMake 3.25 or later, and Rust with Cargo. On Apple Silicon use the tools listed above and run `./vst3/build.sh`. On Windows use Visual Studio 2022 with the Desktop development with C++ workload and the x64 MSVC Rust toolchain. Run `./vst3/build.ps1` in PowerShell.
 
-The build scripts check model hashes, fetch pinned dependencies, build the instrument and run both a note test and Steinberg’s validator. Copy `build/vst/VST3/Release/GrandAster.vst3` as described above. The Mac script builds the Audio Unit too.
+On Linux, install a C++20 toolchain (GCC 11 or newer), Eigen 3.4 and the OpenSSL 3 development headers. On Debian/Ubuntu the additional packages are `build-essential libeigen3-dev libssl-dev`. Use CMake 3.25 or newer. Then run the build from the repository root.
+
+```sh
+./vst3/build.sh                # Build and test the VST3 bundle
+./vst3/build.sh --package      # Also create a .tar.gz for this architecture
+```
+
+The build scripts check the model hashes, fetch the pinned Steinberg SDK, build the instrument and run both a note test and Steinberg’s validator. The Linux bundle is at `build/vst-linux/VST3/Release/GrandAster.vst3` and the archive is in `build/`. Mac and Windows put their bundles in `build/vst/VST3/Release/`. The Mac script builds the Audio Unit too.
 
 ## Checks and scope
 

@@ -1,19 +1,18 @@
 --- a/native/convolve.hpp
 +++ b/native/convolve.hpp
-@@ -6,75 +6,130 @@
- #include <memory>
+@@ -7,77 +7,129 @@
  #ifdef _WIN32
  #include <immintrin.h>
--#else
+ #endif
 -#include <cstdint>
 -#include <span>
- #endif
  namespace poly {
  using Vec = std::vector<double>;
  constexpr int B = 128, N = 1408, H = 64, NM = N * H;
  using Real = float;
- #ifdef _WIN32
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
 -using FFT = std::unique_ptr<RealFFT>;
++#ifdef _WIN32
 +// The same packed real FFT as RealFFT, with a fused zero-padded
 +// eight-point first pass. Samples from each quarter are read in order.
 +struct CorrFFT : RealFFT {
@@ -119,6 +118,8 @@
 -    Wave coeff, history;
 -#ifdef _WIN32
 -    Wave re, im;
+-#elif defined(ASTER_PORTABLE)
+-    Wave re;
 -#else
 -    std::unique_ptr<Real[]> fftScratch;
 -    std::span<Real> re, im;
@@ -145,6 +146,8 @@
 -          nf(l + 1), coeff(4 * nf * k * p), history(2 * nf * k * p),
 -#ifdef _WIN32
 -          re(2 * l), im(2 * l),
+-#elif defined(ASTER_PORTABLE)
+-          re(2 * l),
 -#else
 -          fftScratch(std::make_unique<Real[]>(4 * l + 3 * 256 / sizeof(Real))),
 -#endif
@@ -154,7 +157,7 @@
            , response(4 * l)
  #endif
      {
- #ifdef _WIN32
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
 -        fft = std::make_unique<RealFFT>(2 * l);
 -#else
 -        const auto address = reinterpret_cast<std::uintptr_t>(fftScratch.get());
@@ -165,6 +168,7 @@
 -        const auto reOffset = l == 128 ? shortFftRealOffset / sizeof(Real) : 0;
 -        re = {start + reOffset, n};
 -        im = {start + n + 256 / sizeof(Real) + imOffset, n};
++#ifdef _WIN32
 +        fft = std::make_unique<CorrFFT>(2 * l);
 +        if (split) {
 +            otherFFT = std::make_unique<CorrFFT>(2 * l);
@@ -174,7 +178,21 @@
          fft = vDSP_create_fftsetup(log, kFFTRadix2);
  #endif
          if (!fft)
-@@ -102,35 +157,54 @@
+@@ -90,11 +142,11 @@
+                     forward(coeff.data() + ((j * k + part) * 2 + c) * 2 * nf);
+                 }
+     }
+-#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
++#ifndef _WIN32
+     ~Tier() { vDSP_destroy_fftsetup(fft); }
+ #endif
+     void forward(Real *out) {
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
++#ifdef _WIN32
+         fft->forward(re.data(), out);
+ #else
+         std::fill(re.begin() + length, re.end(), 0.);
+@@ -105,35 +157,54 @@
          std::copy_n(im.data(), nf, out + nf);
  #endif
      }
@@ -243,7 +261,7 @@
              }
              for (int i = 0; i < parts; i++) {
                  int idx = j * parts + (slot - i + parts) % parts;
-@@ -138,22 +212,30 @@
+@@ -141,22 +212,30 @@
                      continue;
                  nonzero = true;
                  auto f = history.data() + idx * 2 * nf;
@@ -288,7 +306,7 @@
                      for (; b < nf; b++) {
                          y[b] += f[b] * h[b] - f[b + nf] * h[b + nf];
                          y[b + nf] += f[b] * h[b + nf] + f[b + nf] * h[b];
-@@ -161,24 +243,18 @@
+@@ -164,27 +243,18 @@
                  }
              }
          }
@@ -318,11 +336,17 @@
 -            for (int b = 0; b < 2 * length; b++)
 -                response[2 * b + c] = re[b] / (2 * length);
 -#else
+-#ifdef ASTER_PORTABLE
+-            fft->inverse(y, re.data());
+-#else
              std::copy_n(y, nf, re.data());
              std::copy_n(y + nf, nf, im.data());
              for (int b = 1; b < length; b++) {
-@@ -189,9 +265,52 @@
+@@ -193,12 +263,54 @@
+             }
+             Split z{re.data(), im.data()};
              vDSP_fft_zip(fft, &z, 1, log, FFT_INVERSE);
+-#endif
              for (int b = 0; b < 2 * length; b++)
                  sum[2 * ((offset + b) % 8192) + c] += re[b] / (2 * length);
 -#endif
@@ -377,7 +401,7 @@
  #ifdef _WIN32
      void overlapAdd(Vec &sum) const {
          if (responseOffset < 0)
-@@ -212,8 +331,12 @@
+@@ -219,8 +331,12 @@
      Vec sum;
      Tier first, middle, last;
      Filter(int ports, const double *taps)
@@ -392,7 +416,7 @@
      void clear() {
          std::fill(recent.begin(), recent.end(), 0u);
          std::fill(in.begin(), in.end(), 0);
-@@ -223,13 +346,69 @@
+@@ -230,13 +346,69 @@
              std::fill(tier->acc.begin(), tier->acc.end(), 0);
          }
      }
@@ -463,7 +487,7 @@
              // Bit 15 describes the old contents of this circular slot.
              bool dirty = (recent[j] & (1u << 15)) != 0;
              recent[j] = (recent[j] << 1) | nonzero[j];
-@@ -241,15 +420,19 @@
+@@ -248,15 +420,19 @@
              } else {
                  continue;
              }
@@ -492,26 +516,54 @@
  #else
 --- a/native/engine.cpp
 +++ b/native/engine.cpp
-@@ -5,6 +5,7 @@
+@@ -5,8 +5,7 @@
  #include "win_workers.hpp"
  #include "win_pickup.hpp"
  #include "win_projection.hpp"
+-#elif defined(ASTER_PORTABLE)
+-#include <openssl/sha.h>
 +#include "forceblock.hpp"
  #else
  #include "priority.hpp"
  #include <CommonCrypto/CommonDigest.h>
-@@ -19,10 +20,6 @@
+@@ -21,36 +20,7 @@
  #include <thread>
  #include <cstring>
  #include <stdexcept>
--#if defined(__APPLE__) && defined(PERIODIC)
+-#if defined(__APPLE__) && defined(PERIODIC) && !defined(ASTER_PORTABLE)
 -#define ASTER_MAC_PERIODIC_WORKERS
 -#include <optional>
 -#endif
  namespace poly {
+-#ifdef ASTER_PORTABLE
+-class WorkSignal {
+-    std::counting_semaphore<64> pending{0};
+-
+-  public:
+-    void post() { pending.release(); }
+-    void wait() { pending.acquire(); }
+-};
+-#else
+-class WorkSignal {
+-    dispatch_semaphore_t pending = dispatch_semaphore_create(0);
+-
+-  public:
+-    WorkSignal() {
+-        if (!pending)
+-            throw std::bad_alloc();
+-    }
+-    WorkSignal(const WorkSignal &) = delete;
+-    WorkSignal &operator=(const WorkSignal &) = delete;
+-    ~WorkSignal() { dispatch_release(pending); }
+-    void post() { dispatch_semaphore_signal(pending); }
+-    void wait() { dispatch_semaphore_wait(pending, DISPATCH_TIME_FOREVER); }
+-};
+-#endif
+-
  using Clock = std::chrono::steady_clock;
  using Time = Clock::time_point;
-@@ -40,9 +37,9 @@
+ double ms(Time a, Time b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+@@ -67,9 +37,9 @@
  constexpr int shift = 32;
  struct Slot {
  #ifdef _WIN32
@@ -523,7 +575,7 @@
  #endif
      int64_t clock = 0;
      Cmd cmds[256];
-@@ -70,8 +67,8 @@
+@@ -97,8 +67,8 @@
      Music inverse;
  #ifdef _WIN32
      BlockWorker worker;
@@ -533,7 +585,7 @@
      Vec matrix, all;
      double l[66]{}, old[66]{};
      bool held[128]{}, pedal = false, headUp[3]{true, true, true};
-@@ -81,9 +78,10 @@
+@@ -108,9 +78,10 @@
      Controls(Config cfg, bool live)
          : c(cfg), inverse(c.heads, N)
  #ifdef _WIN32
@@ -547,7 +599,7 @@
      {
  #ifndef _WIN32
          (void)live;
-@@ -92,8 +90,13 @@
+@@ -119,8 +90,13 @@
          for (auto &x : base)
              x = upper;
          for (int j = 0; j < 66; ++j)
@@ -561,7 +613,7 @@
      }
      void refresh(Slot &dst, int pos, bool initial) {
          double val[66];
-@@ -116,25 +119,54 @@
+@@ -143,25 +119,54 @@
                  common = x;
              votes += x == common ? 1 : -1;
          }
@@ -632,7 +684,7 @@
  #endif
          dst.delta.swap(inverse.delta);
          dst.change = pos;
-@@ -210,6 +242,9 @@
+@@ -237,6 +242,9 @@
      // The live ring has spare capacity for the four-block Mac adapter.
      std::vector<Slot> slots;
      Controls control;
@@ -642,21 +694,21 @@
      Music mech;
      Filter filter;
      std::vector<float> window;
-@@ -223,9 +258,6 @@
+@@ -250,9 +258,6 @@
      DriveProjection driveProjection{c.p, N, c.drive};
      std::vector<ForceRow> forceRows;
      std::vector<int> projectionPanels;
--#elif defined(__APPLE__) && defined(__aarch64__)
+-#elif (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
 -    static constexpr int forceBandRows = 32;
 -    std::vector<std::array<int, 2>> forceBands;
  #endif
      std::vector<float> drive32, mic32, project32, acc32, radiate32;
      // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
-@@ -245,27 +277,6 @@
+@@ -272,30 +277,9 @@
                            out.data());
              folded.insert(folded.end(), out.begin(), out.end());
          }
--#if defined(__APPLE__) && defined(__aarch64__)
+-#if (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
 -        if (c.p == 472) {
 -            static_assert(B % forceBandRows == 0);
 -            for (size_t start = 0; start < folded.size(); start += forceBandRows * span) {
@@ -679,8 +731,12 @@
 -#endif
      }
      std::thread workers[stages];
-     dispatch_semaphore_t work[stages], lossReady;
-@@ -277,11 +288,11 @@
+-    WorkSignal work[stages], lossReady;
++    dispatch_semaphore_t work[stages], lossReady;
+     std::atomic<int> stop{0};
+ #ifdef _WIN32
+     static constexpr int threads = 6;
+@@ -304,11 +288,11 @@
  #endif
      int64_t nextIn = 0, nextOut = 0;
      Pipeline(Config cfg, void *src, Generate gen, bool realtime)
@@ -694,35 +750,49 @@
  #endif
      {
          cached.reserve(c.p);
-@@ -321,6 +332,9 @@
-             for (auto w : work)
-                 if (!w)
-                     throw std::bad_alloc();
+@@ -341,7 +325,18 @@
+ #endif
+         for (auto &x : slots)
+             x.init(c);
++        for (auto &w : work)
++            w = dispatch_semaphore_create(0);
++        lossReady = dispatch_semaphore_create(0);
+         try {
++            for (auto w : work)
++                if (!w)
++                    throw std::bad_alloc();
 +#ifdef _WIN32
 +            if(!sourceReady) throw std::bad_alloc();
 +#endif
-             if (!lossReady)
-                 throw std::bad_alloc();
++            if (!lossReady)
++                throw std::bad_alloc();
              for (int j = 0; j < threads; ++j)
-@@ -336,6 +350,9 @@
+                 workers[j] = std::thread([this, j] { loop(j); });
+         } catch (...) {
+@@ -353,15 +348,42 @@
+     void shutdown() {
+         stop = 1;
          for (auto &w : work)
-             if (w)
-                 dispatch_semaphore_signal(w);
+-            w.post();
+-        lossReady.post();
++            if (w)
++                dispatch_semaphore_signal(w);
 +#ifdef _WIN32
 +        if (sourceReady) dispatch_semaphore_signal(sourceReady);
 +#endif
-         if (lossReady)
-             dispatch_semaphore_signal(lossReady);
++        if (lossReady)
++            dispatch_semaphore_signal(lossReady);
          for (auto &t : workers)
-@@ -344,12 +361,29 @@
-         for (auto w : work)
-             if (w)
-                 dispatch_release(w);
+             if (t.joinable())
+                 t.join();
++        for (auto w : work)
++            if (w)
++                dispatch_release(w);
 +#ifdef _WIN32
 +        if(sourceReady) dispatch_release(sourceReady);
 +#endif
-         if (lossReady)
-             dispatch_release(lossReady);
++        if (lossReady)
++            dispatch_release(lossReady);
      }
      Slot &at(int64_t i) { return slots[i % slots.size()]; }
 -    void convert(int64_t i, Slot &x) {
@@ -745,16 +815,16 @@
          std::memmove(window.data(), window.data() + B * p, (B + shift) * p * sizeof(float));
          std::copy_n(x.raw.data(), B * p, window.data() + (B + shift) * p);
          const int64_t phase = i ? 1 + (i - 1) % 45 : 0;
-@@ -359,23 +393,6 @@
+@@ -371,23 +393,6 @@
                  const auto row = phase * B + t;
                  forceRows[row].convert(folded.data() + row * span,
                                         window.data() + (B - 32) * p, p, x.force.data() + t * p);
 -            }
 -        } else
--#elif defined(__APPLE__) && defined(__aarch64__)
+-#elif (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
 -        if (!forceBands.empty()) {
--            // Keep the original port layout, FIR sample order, and Accelerate
--            // SGEMM. Each band omits only columns zero in all of its rows.
+-            // Keep the original port layout and FIR sample order. Each band
+-            // omits only columns zero in all of its rows.
 -            for (int t = 0; t < B; t += forceBandRows) {
 -                const auto row = phase * B + t;
 -                const auto [first, end] = forceBands[row / forceBandRows];
@@ -769,15 +839,16 @@
              }
          } else
  #endif
-@@ -392,13 +409,20 @@
+@@ -404,13 +409,20 @@
          for (int t = 0; t < B; t++)
              for (int j = 0; j < p; j++)
                  x.nonzero[j] |= unsigned(x.force[t * p + j] != 0.f);
 -        // Correction reads only force and nonzero. Its FFTs can run while
 -        // projection builds the modal drive in this same slot.
+-        work[4].post();
 +        }
 +#ifdef _WIN32
-         dispatch_semaphore_signal(work[4]);
++        dispatch_semaphore_signal(work[4]);
 +#endif
 +    }
 +    void project(Slot &x) {
@@ -792,7 +863,7 @@
          if (!count) {
              std::fill(x.acc.begin(), x.acc.end(), 0.);
              return;
-@@ -438,21 +462,34 @@
+@@ -450,21 +462,34 @@
                      drive = compactDrive.data();
              }
  #ifdef _WIN32
@@ -835,7 +906,7 @@
              return;
          }
          for (int j = 0; j < count; j++)
-@@ -465,6 +502,17 @@
+@@ -477,6 +502,17 @@
      }
      void advance(int64_t i, Slot &x) {
          auto run = [&](int from, int count) {
@@ -853,7 +924,7 @@
              if (count)
                  music_block(&mech, count, c.mass, c.k, c.patterns, c.weights,
                              x.lift.data() + 2 * c.heads * from, x.acc.data() + N * from);
-@@ -474,15 +522,29 @@
+@@ -486,15 +522,29 @@
              t = x.change;
              if (i)
                  run(0, t);
@@ -886,7 +957,12 @@
          int width = 2 * c.len;
          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, B, width, N, .08f, acc32.data(), N,
                      mic32.data(), N, 0.f, radiate32.data(), width);
-@@ -505,16 +567,9 @@
+@@ -513,40 +563,23 @@
+     // Stage 4 convolves in parallel with 3, then waits for 3 and computes
+     // pickup (timing column 5). Publishing ready releases the entire slot.
+     void loop(int stage) {
+-#if defined(__APPLE__) && !defined(ASTER_PORTABLE)
++#ifndef _WIN32
          pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
          BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
  #endif
@@ -896,7 +972,7 @@
 -        if (live)
 -            prio.emplace();
 -#endif
--#else
+-#elif !defined(ASTER_PORTABLE)
          AudioPolicy prio(live);
 -#endif
 -#ifdef _WIN32
@@ -905,7 +981,12 @@
          if (live && stage == 3)
              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
  #endif
-@@ -525,16 +580,6 @@
+         for (int64_t i = 0;; i++) {
+-            work[stage].wait();
++            dispatch_semaphore_wait(work[stage], DISPATCH_TIME_FOREVER);
+             if (stage == 3)
+-                lossReady.wait();
++                dispatch_semaphore_wait(lossReady, DISPATCH_TIME_FOREVER);
              if (stop)
                  return;
              auto &x = at(i);
@@ -922,7 +1003,7 @@
              auto start = Clock::now();
              try {
                  switch (stage) {
-@@ -553,11 +598,21 @@
+@@ -565,11 +598,21 @@
                          std::memset(control.ramp, 0, sizeof(control.ramp));
                      }
                      control.run(x.clock, x);
@@ -945,31 +1026,47 @@
                      break;
                  case 3:
                      if (x.reset >= 0) {
-@@ -597,13 +652,23 @@
+@@ -609,16 +652,26 @@
              x.cost[stage] = ms(start, x.finished[stage]);
              switch (stage) {
              case 0:
+-                work[2].post();
 +#ifdef _WIN32
 +                dispatch_semaphore_signal(sourceReady);
 +#else
-                 dispatch_semaphore_signal(work[2]);
++                dispatch_semaphore_signal(work[2]);
 +#endif
                  break;
              case 1:
+-                lossReady.post();
 +#ifdef _WIN32
 +                dispatch_semaphore_signal(work[2]);
 +#endif
-                 dispatch_semaphore_signal(lossReady);
++                dispatch_semaphore_signal(lossReady);
                  break;
              case 2:
-                 dispatch_semaphore_signal(work[3]);
+-                work[3].post();
++                dispatch_semaphore_signal(work[3]);
 +#ifndef _WIN32
 +                dispatch_semaphore_signal(work[4]);
 +#endif
                  break;
              case 3:
-                 dispatch_semaphore_signal(work[5]);
-@@ -634,11 +699,7 @@
+-                work[5].post();
++                dispatch_semaphore_signal(work[5]);
+                 break;
+ #ifdef _WIN32
+             // Both output stages are independent. The last worker
+@@ -629,7 +682,7 @@
+                     break;
+ #else
+             case 4: {
+-                work[5].wait();
++                dispatch_semaphore_wait(work[5], DISPATCH_TIME_FOREVER);
+                 if (stop)
+                     return;
+                 auto a = Clock::now();
+@@ -646,11 +699,7 @@
              }
          }
      }
@@ -981,7 +1078,7 @@
          if (stop || count < 0 || count > 256 || (count && !cmds))
              return -1;
          int reset = -1;
-@@ -663,8 +724,6 @@
+@@ -675,8 +724,6 @@
          auto &x = at(nextIn++);
  #ifdef _WIN32
          x.finishedOutputs.store(0);
@@ -990,7 +1087,18 @@
  #endif
          x.clock = clock < 0 ? nextIn - 1 : clock;
          x.ready.store(false);
-@@ -735,11 +794,7 @@
+@@ -693,8 +740,8 @@
+         if (reset >= 0)
+             x.cmds[0].frame = 0;
+         x.start = Clock::now();
+-        work[0].post();
+-        work[1].post();
++        dispatch_semaphore_signal(work[0]);
++        dispatch_semaphore_signal(work[1]);
+         return 1;
+     }
+     bool muted = false;
+@@ -747,11 +794,7 @@
              },
              realtime);
          for (int j = 0; j < 8; ++j)
@@ -1002,7 +1110,17 @@
          double out[256];
          auto deadline = Clock::now() + std::chrono::seconds(10);
          while (warm->nextOut < 8) {
-@@ -794,11 +849,15 @@
+@@ -792,9 +835,6 @@
+         unsigned char hash[32];
+ #ifdef _WIN32
+         hashTable(data->data(), bytes, hash);
+-#elif defined(ASTER_PORTABLE)
+-        if (!SHA256(reinterpret_cast<const unsigned char *>(data->data()), bytes, hash))
+-            throw std::runtime_error("Cannot hash model file: " + path.string());
+ #else
+         CC_SHA256(data->data(), bytes, hash);
+ #endif
+@@ -809,11 +849,15 @@
      // Keep a single shared copy of the consumed triangle after verifying the asset.
      const double *loadLoss(const char *name, size_t count, const char *expected) {
          const auto *values = load<double>(name, count, expected);
@@ -1018,7 +1136,7 @@
      }
  #include "bank.inc"
      explicit Bank(const std::filesystem::path &path) : dir(path) {}
-@@ -820,7 +879,7 @@
+@@ -835,7 +879,7 @@
      std::shared_ptr<const Bank> bank;
      Config config = bank->config;
      std::unique_ptr<void, decltype(&wire_drop)> source{
@@ -1027,7 +1145,7 @@
      std::unique_ptr<Pipeline> pipeline;
      explicit Impl(const std::filesystem::path &path, bool realtime)
          : live(realtime), bank(sharedBank(path)) {
-@@ -839,11 +898,6 @@
+@@ -854,11 +898,6 @@
  int Instrument::submitAt(const Cmd *e, int n, int64_t block) {
      return impl->pipeline->submit(e, n, block);
  }
@@ -1053,14 +1171,16 @@
      int64_t consumed() const;
 --- a/native/mechanics.hpp
 +++ b/native/mechanics.hpp
-@@ -1,3 +1,6 @@
+@@ -1,13 +1,13 @@
 +#ifdef _WIN32
 +#include "loss_inverse.hpp"
 +#endif
  #ifdef _WIN32
  #include "win_math.hpp"
+-#elif defined(ASTER_PORTABLE)
+-#include "portable_math.hpp"
  #else
-@@ -5,7 +8,6 @@
+ #include <Accelerate/Accelerate.h>
  #endif
  #include <vector>
  // Moving E4 damper. Upward displacement is positive throughout.
@@ -1068,10 +1188,10 @@
  #include <array>
  #include <cmath>
  #include <cstddef>
-@@ -44,7 +46,19 @@
+@@ -46,7 +46,19 @@
      return {elastic + viscous, viscous * relative_speed, elastic.value * compression.value / 3.};
  }
-
+ 
 +#ifdef _WIN32
 +// Explicit rounding matches the original MSVC /fp:fast head recurrence.
 +inline double fm(double a, double b, double c) {
@@ -1086,16 +1206,16 @@
  constexpr int G = 64;
 +#ifdef _WIN32
  constexpr int triangleSize = G * (G + 1) / 2;
-
+ 
  void packLossTriangle(const double *matrix, double *triangle, int groups) {
-@@ -54,34 +68,72 @@
+@@ -56,43 +68,79 @@
              triangle += G - row;
          }
  }
 +#endif
  constexpr double h = 1. / 48000;
  using Vec = std::vector<double>;
-
+ 
  #ifdef _WIN32
  // Match the MSVC AVX2 row dot: two 8-lane FMA accumulators,
  // followed by horizontal additions within each 128-bit half.
@@ -1183,7 +1303,16 @@
      }
  }
  #endif
-@@ -99,21 +151,35 @@
+ 
+ double dot(const double *x, const double *y, int n) {
+     double val = 0;
+-#ifdef __clang__
+ #pragma clang loop vectorize(enable)
+-#endif
+     for (int i = 0; i < n; ++i)
+         val += x[i] * y[i];
+     return val;
+@@ -103,21 +151,35 @@
      int heads, n;
      Vec R, q, v;
      std::vector<float> delta = std::vector<float>(n * G);
@@ -1219,11 +1348,11 @@
                      a[row * G + col] = .5 * h * *values++;
                  a[row * G + row] += 1.;
              }
--#ifdef _WIN32
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
              using Block = Eigen::Matrix<double, G, G>;
              Eigen::Map<Block> matrix(a);
              Eigen::LLT<Block> factor(matrix);
-@@ -121,6 +187,8 @@
+@@ -125,6 +187,8 @@
                  return 1;
              matrix = factor.solve(Block::Identity());
  #else
@@ -1232,7 +1361,7 @@
              char tri = 'L';
              int size = G, info;
              dpotrf_(&tri, &size, a, &size, &info);
-@@ -133,12 +201,20 @@
+@@ -137,12 +201,20 @@
              for (int i = 0; i < G; ++i)
                  for (int j = 0; j < i; ++j)
                      a[i * G + j] = a[j * G + i];
@@ -1254,7 +1383,7 @@
  };
  static int music_block(Music *x, int count, double mass, const double *k, const double *P,
                         const double *W, const double *lift, double *acc) {
-@@ -149,6 +225,53 @@
+@@ -153,6 +225,53 @@
          for (int j = 0; j < x->heads; ++j) {
              const auto z = lift + (t * x->heads + j) * 2;
              auto &y = x->height[j], &s = x->speed[j];
@@ -1308,7 +1437,7 @@
              double support =
                  contact(z[0] - y, z[1] - s, lifter_stiffness, lifter_viscosity).force.value;
              auto a = P + 2 * j * n, b = a + n;
-@@ -170,8 +293,31 @@
+@@ -174,8 +293,31 @@
                      f[i] -= F0 * a[i] + F1 * b[i];
              s += (h / mass) * (support + total - mass * gravity - pivot_drag * s);
              y += h * s;
@@ -1340,7 +1469,7 @@
              double rhs[G], mid[G];
              for (int j = 0; j < G; ++j) {
                  int i = b + j;
-@@ -180,9 +326,6 @@
+@@ -184,20 +326,14 @@
              float reduced[G], term[G];
              for (int j = 0; j < G; ++j)
                  reduced[j] = rhs[j];
@@ -1350,7 +1479,10 @@
              for (int j = 0; j < G; ++j) {
                  auto row = x->delta.data() + (b + j) * G;
                  float sum = 0.f;
-@@ -191,7 +334,6 @@
+-#ifdef __clang__
+ #pragma clang loop vectorize(enable)
+-#endif
+                 for (int l = 0; l < G; ++l)
                      sum += row[l] * reduced[l];
                  term[j] = sum;
              }
@@ -1358,7 +1490,7 @@
              for (int j = 0; j < G; ++j)
                  mid[j] = rhs[j] + term[j];
              for (int j = 0; j < G; ++j) {
-@@ -201,7 +343,176 @@
+@@ -207,7 +343,176 @@
                  v[i] += dv;
                  q[i] += h * v[i];
              }
@@ -1902,6 +2034,26 @@
              ready.acquire();
 --- a/plugin/adapter.hpp
 +++ b/plugin/adapter.hpp
+@@ -5,7 +5,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <cmath>
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
++#ifdef _WIN32
+ #include <chrono>
+ #else
+ #include <mach/mach_time.h>
+@@ -13,8 +13,8 @@
+ 
+ namespace aster {
+ using poly::Cmd;
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
+-constexpr int lead = 8 * 128; // Keep eight blocks in flight for the preview backends.
++#ifdef _WIN32
++constexpr int lead = 8 * 128; // Allow the independent output workers to overlap.
+ #else
+ constexpr int lead = 4 * 128; // One assembled input block and three scheduled blocks.
+ #endif
 @@ -30,7 +30,10 @@
      }
  };
@@ -1913,7 +2065,16 @@
      std::array<Event, cap> fifo{}, heap{};
      std::atomic<uint64_t> write{0}, read{0};
      std::atomic_flag producer = ATOMIC_FLAG_INIT;
-@@ -132,6 +135,56 @@
+@@ -95,7 +98,7 @@
+     Cmd batch[256]{};
+     int count = 0;
+     bool resetPending = false;
+-#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
++#ifndef _WIN32
+     uint64_t poll, timeout;
+ #endif
+     double level = -1;
+@@ -132,10 +135,60 @@
          e.frame = native % 128;
          batch[count++] = e;
      }
@@ -1970,6 +2131,20 @@
      // Consume each output exactly once. Hosts can pull several blocks per
      // callback and can render faster than real time on export.
      bool readOutput(bool offline) {
+-#if defined(_WIN32) || defined(ASTER_PORTABLE)
++#ifdef _WIN32
+         using Clock = std::chrono::steady_clock;
+         auto deadline = Clock::now() + std::chrono::milliseconds(offline ? 5000 : 50);
+         do {
+@@ -162,7 +215,7 @@
+     Adapter(const std::filesystem::path &dir, double hz)
+         : piano(dir, true), rate(hz), scale(hz == std::floor(hz) ? 1 : 1000000),
+           ticks(std::llround(hz * scale)) {
+-#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
++#ifndef _WIN32
+         mach_timebase_info_data_t tb;
+         mach_timebase_info(&tb);
+         poll = 12000ull * tb.denom / tb.numer;
 @@ -191,8 +244,36 @@
          level = -1;
      }

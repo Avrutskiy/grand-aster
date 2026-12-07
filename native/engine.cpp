@@ -5,6 +5,8 @@
 #include "win_workers.hpp"
 #include "win_pickup.hpp"
 #include "win_projection.hpp"
+#elif defined(ASTER_PORTABLE)
+#include <openssl/sha.h>
 #else
 #include "priority.hpp"
 #include <CommonCrypto/CommonDigest.h>
@@ -19,11 +21,36 @@
 #include <thread>
 #include <cstring>
 #include <stdexcept>
-#if defined(__APPLE__) && defined(PERIODIC)
+#if defined(__APPLE__) && defined(PERIODIC) && !defined(ASTER_PORTABLE)
 #define ASTER_MAC_PERIODIC_WORKERS
 #include <optional>
 #endif
 namespace poly {
+#ifdef ASTER_PORTABLE
+class WorkSignal {
+    std::counting_semaphore<64> pending{0};
+
+  public:
+    void post() { pending.release(); }
+    void wait() { pending.acquire(); }
+};
+#else
+class WorkSignal {
+    dispatch_semaphore_t pending = dispatch_semaphore_create(0);
+
+  public:
+    WorkSignal() {
+        if (!pending)
+            throw std::bad_alloc();
+    }
+    WorkSignal(const WorkSignal &) = delete;
+    WorkSignal &operator=(const WorkSignal &) = delete;
+    ~WorkSignal() { dispatch_release(pending); }
+    void post() { dispatch_semaphore_signal(pending); }
+    void wait() { dispatch_semaphore_wait(pending, DISPATCH_TIME_FOREVER); }
+};
+#endif
+
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 double ms(Time a, Time b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
@@ -223,7 +250,7 @@ struct Pipeline {
     DriveProjection driveProjection{c.p, N, c.drive};
     std::vector<ForceRow> forceRows;
     std::vector<int> projectionPanels;
-#elif defined(__APPLE__) && defined(__aarch64__)
+#elif (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
     static constexpr int forceBandRows = 32;
     std::vector<std::array<int, 2>> forceBands;
 #endif
@@ -245,7 +272,7 @@ struct Pipeline {
                           out.data());
             folded.insert(folded.end(), out.begin(), out.end());
         }
-#if defined(__APPLE__) && defined(__aarch64__)
+#if (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
         if (c.p == 472) {
             static_assert(B % forceBandRows == 0);
             for (size_t start = 0; start < folded.size(); start += forceBandRows * span) {
@@ -268,7 +295,7 @@ struct Pipeline {
 #endif
     }
     std::thread workers[stages];
-    dispatch_semaphore_t work[stages], lossReady;
+    WorkSignal work[stages], lossReady;
     std::atomic<int> stop{0};
 #ifdef _WIN32
     static constexpr int threads = 6;
@@ -314,15 +341,7 @@ struct Pipeline {
 #endif
         for (auto &x : slots)
             x.init(c);
-        for (auto &w : work)
-            w = dispatch_semaphore_create(0);
-        lossReady = dispatch_semaphore_create(0);
         try {
-            for (auto w : work)
-                if (!w)
-                    throw std::bad_alloc();
-            if (!lossReady)
-                throw std::bad_alloc();
             for (int j = 0; j < threads; ++j)
                 workers[j] = std::thread([this, j] { loop(j); });
         } catch (...) {
@@ -334,18 +353,11 @@ struct Pipeline {
     void shutdown() {
         stop = 1;
         for (auto &w : work)
-            if (w)
-                dispatch_semaphore_signal(w);
-        if (lossReady)
-            dispatch_semaphore_signal(lossReady);
+            w.post();
+        lossReady.post();
         for (auto &t : workers)
             if (t.joinable())
                 t.join();
-        for (auto w : work)
-            if (w)
-                dispatch_release(w);
-        if (lossReady)
-            dispatch_release(lossReady);
     }
     Slot &at(int64_t i) { return slots[i % slots.size()]; }
     void convert(int64_t i, Slot &x) {
@@ -361,10 +373,10 @@ struct Pipeline {
                                        window.data() + (B - 32) * p, p, x.force.data() + t * p);
             }
         } else
-#elif defined(__APPLE__) && defined(__aarch64__)
+#elif (defined(__APPLE__) && defined(__aarch64__)) || defined(ASTER_PORTABLE)
         if (!forceBands.empty()) {
-            // Keep the original port layout, FIR sample order, and Accelerate
-            // SGEMM. Each band omits only columns zero in all of its rows.
+            // Keep the original port layout and FIR sample order. Each band
+            // omits only columns zero in all of its rows.
             for (int t = 0; t < B; t += forceBandRows) {
                 const auto row = phase * B + t;
                 const auto [first, end] = forceBands[row / forceBandRows];
@@ -394,7 +406,7 @@ struct Pipeline {
                 x.nonzero[j] |= unsigned(x.force[t * p + j] != 0.f);
         // Correction reads only force and nonzero. Its FFTs can run while
         // projection builds the modal drive in this same slot.
-        dispatch_semaphore_signal(work[4]);
+        work[4].post();
         int count = 0;
         for (int j = 0; j < p; j++)
             if (x.nonzero[j])
@@ -501,7 +513,7 @@ struct Pipeline {
     // Stage 4 convolves in parallel with 3, then waits for 3 and computes
     // pickup (timing column 5). Publishing ready releases the entire slot.
     void loop(int stage) {
-#ifndef _WIN32
+#if defined(__APPLE__) && !defined(ASTER_PORTABLE)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
 #endif
@@ -511,7 +523,7 @@ struct Pipeline {
         if (live)
             prio.emplace();
 #endif
-#else
+#elif !defined(ASTER_PORTABLE)
         AudioPolicy prio(live);
 #endif
 #ifdef _WIN32
@@ -519,9 +531,9 @@ struct Pipeline {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #endif
         for (int64_t i = 0;; i++) {
-            dispatch_semaphore_wait(work[stage], DISPATCH_TIME_FOREVER);
+            work[stage].wait();
             if (stage == 3)
-                dispatch_semaphore_wait(lossReady, DISPATCH_TIME_FOREVER);
+                lossReady.wait();
             if (stop)
                 return;
             auto &x = at(i);
@@ -597,16 +609,16 @@ struct Pipeline {
             x.cost[stage] = ms(start, x.finished[stage]);
             switch (stage) {
             case 0:
-                dispatch_semaphore_signal(work[2]);
+                work[2].post();
                 break;
             case 1:
-                dispatch_semaphore_signal(lossReady);
+                lossReady.post();
                 break;
             case 2:
-                dispatch_semaphore_signal(work[3]);
+                work[3].post();
                 break;
             case 3:
-                dispatch_semaphore_signal(work[5]);
+                work[5].post();
                 break;
 #ifdef _WIN32
             // Both output stages are independent. The last worker
@@ -617,7 +629,7 @@ struct Pipeline {
                     break;
 #else
             case 4: {
-                dispatch_semaphore_wait(work[5], DISPATCH_TIME_FOREVER);
+                work[5].wait();
                 if (stop)
                     return;
                 auto a = Clock::now();
@@ -681,8 +693,8 @@ struct Pipeline {
         if (reset >= 0)
             x.cmds[0].frame = 0;
         x.start = Clock::now();
-        dispatch_semaphore_signal(work[0]);
-        dispatch_semaphore_signal(work[1]);
+        work[0].post();
+        work[1].post();
         return 1;
     }
     bool muted = false;
@@ -780,6 +792,9 @@ struct Bank {
         unsigned char hash[32];
 #ifdef _WIN32
         hashTable(data->data(), bytes, hash);
+#elif defined(ASTER_PORTABLE)
+        if (!SHA256(reinterpret_cast<const unsigned char *>(data->data()), bytes, hash))
+            throw std::runtime_error("Cannot hash model file: " + path.string());
 #else
         CC_SHA256(data->data(), bytes, hash);
 #endif

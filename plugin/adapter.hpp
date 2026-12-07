@@ -5,7 +5,7 @@
 #include <atomic>
 #include <bitset>
 #include <cmath>
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
 #include <chrono>
 #else
 #include <mach/mach_time.h>
@@ -13,8 +13,8 @@
 
 namespace aster {
 using poly::Cmd;
-#ifdef _WIN32
-constexpr int lead = 8 * 128; // Allow the independent output workers to overlap.
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
+constexpr int lead = 8 * 128; // Keep eight blocks in flight for the preview backends.
 #else
 constexpr int lead = 4 * 128; // One assembled input block and three scheduled blocks.
 #endif
@@ -95,7 +95,7 @@ class Adapter {
     Cmd batch[256]{};
     int count = 0;
     bool resetPending = false;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
     uint64_t poll, timeout;
 #endif
     double level = -1;
@@ -135,7 +135,7 @@ class Adapter {
     // Consume each output exactly once. Hosts can pull several blocks per
     // callback and can render faster than real time on export.
     bool readOutput(bool offline) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
         using Clock = std::chrono::steady_clock;
         auto deadline = Clock::now() + std::chrono::milliseconds(offline ? 5000 : 50);
         do {
@@ -162,7 +162,7 @@ class Adapter {
     Adapter(const std::filesystem::path &dir, double hz)
         : piano(dir, true), rate(hz), scale(hz == std::floor(hz) ? 1 : 1000000),
           ticks(std::llround(hz * scale)) {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
         poll = 12000ull * tb.denom / tb.numer;

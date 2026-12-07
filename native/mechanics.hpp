@@ -1,5 +1,7 @@
 #ifdef _WIN32
 #include "win_math.hpp"
+#elif defined(ASTER_PORTABLE)
+#include "portable_math.hpp"
 #else
 #include <Accelerate/Accelerate.h>
 #endif
@@ -88,7 +90,9 @@ void applyLoss(const float *matrix, const float *rhs, float *term) {
 
 double dot(const double *x, const double *y, int n) {
     double val = 0;
+#ifdef __clang__
 #pragma clang loop vectorize(enable)
+#endif
     for (int i = 0; i < n; ++i)
         val += x[i] * y[i];
     return val;
@@ -113,7 +117,7 @@ struct Music {
                     a[row * G + col] = .5 * h * *values++;
                 a[row * G + row] += 1.;
             }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
             using Block = Eigen::Matrix<double, G, G>;
             Eigen::Map<Block> matrix(a);
             Eigen::LLT<Block> factor(matrix);
@@ -186,7 +190,9 @@ static int music_block(Music *x, int count, double mass, const double *k, const 
             for (int j = 0; j < G; ++j) {
                 auto row = x->delta.data() + (b + j) * G;
                 float sum = 0.f;
+#ifdef __clang__
 #pragma clang loop vectorize(enable)
+#endif
                 for (int l = 0; l < G; ++l)
                     sum += row[l] * reduced[l];
                 term[j] = sum;

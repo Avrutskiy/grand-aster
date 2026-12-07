@@ -1,3 +1,14 @@
+Linux VST3 dependencies
+
+The portable renderer uses Eigen 3.4 for matrix operations and FFTs. Eigen
+source and component license notices are at
+https://gitlab.com/libeigen/eigen/-/tree/3.4.0. The MPL 2.0 is at
+https://www.mozilla.org/MPL/2.0/. Eigen's FFT implementation is derived from
+Kiss FFT, copyright 2003–2009 Mark Borgerding.
+
+The Linux module uses the system's OpenSSL 3 libcrypto for SHA-256.
+OpenSSL license information is at https://www.openssl.org/source/license.html.
+
 Notices from packages pinned in source/Cargo.lock
 
 equivalent 1.0.3

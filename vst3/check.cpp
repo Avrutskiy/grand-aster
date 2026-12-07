@@ -5,6 +5,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#endif
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
 constexpr int leadBlocks = 2;
 #else
 constexpr int leadBlocks = 1;

@@ -6,15 +6,14 @@
 #include <memory>
 #ifdef _WIN32
 #include <immintrin.h>
-#else
+#endif
 #include <cstdint>
 #include <span>
-#endif
 namespace poly {
 using Vec = std::vector<double>;
 constexpr int B = 128, N = 1408, H = 64, NM = N * H;
 using Real = float;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
 using FFT = std::unique_ptr<RealFFT>;
 #else
 using FFT = FFTSetup;
@@ -41,6 +40,8 @@ struct Tier {
     Wave coeff, history;
 #ifdef _WIN32
     Wave re, im;
+#elif defined(ASTER_PORTABLE)
+    Wave re;
 #else
     std::unique_ptr<Real[]> fftScratch;
     std::span<Real> re, im;
@@ -56,6 +57,8 @@ struct Tier {
           nf(l + 1), coeff(4 * nf * k * p), history(2 * nf * k * p),
 #ifdef _WIN32
           re(2 * l), im(2 * l),
+#elif defined(ASTER_PORTABLE)
+          re(2 * l),
 #else
           fftScratch(std::make_unique<Real[]>(4 * l + 3 * 256 / sizeof(Real))),
 #endif
@@ -64,7 +67,7 @@ struct Tier {
           , response(4 * l)
 #endif
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
         fft = std::make_unique<RealFFT>(2 * l);
 #else
         const auto address = reinterpret_cast<std::uintptr_t>(fftScratch.get());
@@ -87,11 +90,11 @@ struct Tier {
                     forward(coeff.data() + ((j * k + part) * 2 + c) * 2 * nf);
                 }
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(ASTER_PORTABLE)
     ~Tier() { vDSP_destroy_fftsetup(fft); }
 #endif
     void forward(Real *out) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ASTER_PORTABLE)
         fft->forward(re.data(), out);
 #else
         std::fill(re.begin() + length, re.end(), 0.);
@@ -179,6 +182,9 @@ struct Tier {
             for (int b = 0; b < 2 * length; b++)
                 response[2 * b + c] = re[b] / (2 * length);
 #else
+#ifdef ASTER_PORTABLE
+            fft->inverse(y, re.data());
+#else
             std::copy_n(y, nf, re.data());
             std::copy_n(y + nf, nf, im.data());
             for (int b = 1; b < length; b++) {
@@ -187,6 +193,7 @@ struct Tier {
             }
             Split z{re.data(), im.data()};
             vDSP_fft_zip(fft, &z, 1, log, FFT_INVERSE);
+#endif
             for (int b = 0; b < 2 * length; b++)
                 sum[2 * ((offset + b) % 8192) + c] += re[b] / (2 * length);
 #endif
