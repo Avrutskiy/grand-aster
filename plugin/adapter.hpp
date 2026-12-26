@@ -1,5 +1,8 @@
 #pragma once
 #include "instrument.hpp"
+#ifdef ASTER_LINUX_DISPATCH
+#include "dispatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -85,7 +88,11 @@ class Inbox {
 // and stereo on one clock regardless of the host's buffer boundaries.
 class Adapter {
     static constexpr int phases = 1024, taps = 2 * radius + 1;
+#ifdef ASTER_LINUX_DISPATCH
+    LinuxInstrument piano;
+#else
     poly::Instrument piano;
+#endif
     const double rate;
     const uint64_t scale, ticks;
     double coeff[phases][taps]{};

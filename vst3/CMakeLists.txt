@@ -46,6 +46,33 @@ elseif(ASTER_PORTABLE)
     target_link_libraries(GrandAster PRIVATE "${ASTER_RUST_LIBRARY}" Eigen3::Eigen OpenSSL::Crypto
         Threads::Threads ${CMAKE_DL_LIBS})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+            # Only the specialized translation unit may emit AVX2 instructions.
+            set(stage "${CMAKE_CURRENT_BINARY_DIR}/x86")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/windows/source.sha256")
+            set(linux_dir "${CMAKE_CURRENT_SOURCE_DIR}/linux")
+            set(windows_dir "${CMAKE_CURRENT_SOURCE_DIR}/windows")
+            file(STRINGS "${windows_dir}/source.sha256" inputs)
+            set(deps "")
+            foreach(line IN LISTS inputs)
+                string(SUBSTRING "${line}" 66 -1 path)
+                list(APPEND deps "${root}/${path}")
+            endforeach()
+            add_custom_command(OUTPUT "${stage}/ready"
+                COMMAND "${CMAKE_COMMAND}" "-Dstage=${stage}" -P "${linux_dir}/prepare.cmake"
+                COMMAND "${CMAKE_COMMAND}" -E touch "${stage}/ready"
+                DEPENDS ${deps} "${windows_dir}/prepare.cmake" "${windows_dir}/source.sha256"
+                    "${windows_dir}/qualified-source.patch" "${linux_dir}/prepare.cmake"
+                    "${linux_dir}/platform.patch"
+                VERBATIM)
+            target_sources(GrandAster PRIVATE "${linux_dir}/avx2.cpp" "${stage}/ready")
+            target_include_directories(GrandAster PRIVATE "${linux_dir}" "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(GrandAster PRIVATE ASTER_LINUX_DISPATCH)
+            set_source_files_properties("${linux_dir}/avx2.cpp" PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma;-ffast-math" COMPILE_DEFINITIONS ASTER_AVX2
+                OBJECT_DEPENDS "${stage}/ready")
+        endif()
         # A host loads several VST3s into one process. Export just the VST3 entry points.
         set(exports "${CMAKE_CURRENT_SOURCE_DIR}/linux.exports")
         target_link_options(GrandAster PRIVATE "LINKER:--version-script=${exports}" "LINKER:-z,defs")

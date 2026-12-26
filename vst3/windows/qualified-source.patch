@@ -2034,7 +2034,14 @@
              ready.acquire();
 --- a/plugin/adapter.hpp
 +++ b/plugin/adapter.hpp
-@@ -5,7 +5,7 @@
+@@ -1,14 +1,11 @@
+ #pragma once
+ #include "instrument.hpp"
+-#ifdef ASTER_LINUX_DISPATCH
+-#include "dispatch.hpp"
+-#endif
+ #include <algorithm>
+ #include <array>
  #include <atomic>
  #include <bitset>
  #include <cmath>
@@ -2043,7 +2050,7 @@
  #include <chrono>
  #else
  #include <mach/mach_time.h>
-@@ -13,8 +13,8 @@
+@@ -16,8 +13,8 @@
  
  namespace aster {
  using poly::Cmd;
@@ -2054,7 +2061,7 @@
  #else
  constexpr int lead = 4 * 128; // One assembled input block and three scheduled blocks.
  #endif
-@@ -30,7 +30,10 @@
+@@ -33,7 +30,10 @@
      }
  };
  class Inbox {
@@ -2065,7 +2072,19 @@
      std::array<Event, cap> fifo{}, heap{};
      std::atomic<uint64_t> write{0}, read{0};
      std::atomic_flag producer = ATOMIC_FLAG_INIT;
-@@ -95,7 +98,7 @@
+@@ -88,11 +88,7 @@
+ // and stereo on one clock regardless of the host's buffer boundaries.
+ class Adapter {
+     static constexpr int phases = 1024, taps = 2 * radius + 1;
+-#ifdef ASTER_LINUX_DISPATCH
+-    LinuxInstrument piano;
+-#else
+     poly::Instrument piano;
+-#endif
+     const double rate;
+     const uint64_t scale, ticks;
+     double coeff[phases][taps]{};
+@@ -102,7 +98,7 @@
      Cmd batch[256]{};
      int count = 0;
      bool resetPending = false;
@@ -2074,7 +2093,7 @@
      uint64_t poll, timeout;
  #endif
      double level = -1;
-@@ -132,10 +135,60 @@
+@@ -139,10 +135,60 @@
          e.frame = native % 128;
          batch[count++] = e;
      }
@@ -2136,7 +2155,7 @@
          using Clock = std::chrono::steady_clock;
          auto deadline = Clock::now() + std::chrono::milliseconds(offline ? 5000 : 50);
          do {
-@@ -162,7 +215,7 @@
+@@ -169,7 +215,7 @@
      Adapter(const std::filesystem::path &dir, double hz)
          : piano(dir, true), rate(hz), scale(hz == std::floor(hz) ? 1 : 1000000),
            ticks(std::llround(hz * scale)) {
@@ -2145,7 +2164,7 @@
          mach_timebase_info_data_t tb;
          mach_timebase_info(&tb);
          poll = 12000ull * tb.denom / tb.numer;
-@@ -191,8 +244,36 @@
+@@ -198,8 +244,36 @@
          level = -1;
      }
      bool render(Inbox &input, float *left, float *right, unsigned frames, double gain,
@@ -2183,7 +2202,7 @@
          if (level < 0)
              level = gain;
          const double smoothing = 1 - std::exp(-1. / (.005 * rate));
-@@ -220,9 +301,17 @@
+@@ -227,9 +301,17 @@
                  command({0, 120, 0});
                  resetPending = false;
              }
@@ -2204,7 +2223,7 @@
              double l = 0, r = 0;
              if (rate == 48000) {
                  l = history[native % 128][0];
-@@ -247,11 +336,7 @@
+@@ -254,11 +336,7 @@
              // the time between callbacks without increasing output delay.
              if (nextNative / 128 != native / 128) {
                  bool run = count || quiet < quietLimit;

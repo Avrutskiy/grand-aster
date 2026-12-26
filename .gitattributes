@@ -2,3 +2,4 @@
 *.bin binary
 *.f64 binary
 /vst3/windows/qualified-source.patch whitespace=-blank-at-eol
+/vst3/linux/platform.patch whitespace=-blank-at-eol

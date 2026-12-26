@@ -10,6 +10,8 @@ Grand Aster is a physically modeled stereo grand piano. Each MIDI strike sets th
 | --- | --- | --- |
 | Mac disk image | AUv2 and VST3 | Apple Silicon, macOS 26 or later |
 | Windows preview | VST3 | Windows 10 or 11 x64, AVX2 and FMA |
+| [Linux x86-64 preview](https://github.com/Avrutskiy/grand-aster/releases/tag/v0.1.0-rc.6-linux.1) | VST3 | AVX2 and FMA for acceleration, portable fallback |
+| [Linux ARM64 preview](https://github.com/Avrutskiy/grand-aster/releases/download/v0.1.0-rc.6/Grand-Aster-0.1.0-rc.6-Linux-aarch64-VST3-preview-20261207.tar.gz) | VST3 | ARM64, portable renderer |
 
 Quit your audio applications before installing. On Mac, open the disk image and copy `GrandAster.component` to `~/Library/Audio/Plug-Ins/Components/` or `GrandAster.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Use Finder’s **Go → Go to Folder** to reach these folders. The Mac builds are ad hoc signed and have not been notarized. macOS may block downloaded copies. You can build the source locally.
 
@@ -21,7 +23,7 @@ tar -xf "$HOME\Downloads\Grand-Aster-0.1.0-rc.6-Windows-x64-VST3-preview.tar.gz"
 
 Copy the entire `GrandAster.vst3` folder to `%LOCALAPPDATA%\Programs\Common\VST3`. Create the folder if needed. The Windows preview is unsigned. On an Intel i7-9750H the corrected RC6 rendered a 142-second score faster than real time. Paced playback occasionally missed a deadline. Use offline export if playback breaks up. The instrument uses the CPU and needs no GPU.
 
-On Linux, choose the VST3 for your host’s architecture. The build targets x86-64 and ARM64, including x86-64 processors without AVX2. Copy the complete `GrandAster.vst3` directory to `~/.vst3/` or to a VST3 search path in your DAW. If you have a preview archive, extract it there with `tar -xzf`. The supplied previews require glibc 2.35 or later, a C++ runtime providing `GLIBCXX_3.4.29`, and OpenSSL 3. Native Linux DAW playback and timing still need verification.
+On Linux, choose the VST3 for your host’s architecture. The build targets x86-64 and ARM64, including x86-64 processors without AVX2. Copy the complete `GrandAster.vst3` directory to `~/.vst3/` or to a VST3 search path in your DAW. If you have a preview archive, extract it there with `tar -xzf`. The supplied previews require glibc 2.35 or later, a C++ runtime providing `GLIBCXX_3.4.29`, and OpenSSL 3. The x86-64 preview selects the accelerated renderer when the CPU supports AVX2 and FMA. Other x86-64 CPUs and ARM64 use the portable renderer. See the [Linux timing and output checks](docs/LINUX_PERFORMANCE.md) for software-host measurements. Hardware audio playback in a Linux DAW still needs verification.
 
 Reopen the host and rescan plugins if needed. In REAPER, insert **VST3i Grand Aster** or **AUi Grand Aster** on a track. Drop in a MIDI file, or arm the track, enable input monitoring and select your keyboard.
 
