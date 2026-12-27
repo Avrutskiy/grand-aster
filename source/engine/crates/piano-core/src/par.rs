@@ -56,6 +56,11 @@ pub fn map_limited<T: Send, F: Fn(usize) -> T + Sync>(n: usize, limit: usize, f:
 
 /// How long an idle worker spins before parking: covers the gap between
 /// the sub-blocks of one host buffer, not the wait for the next buffer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// Linux retains an unpark token even when the signal precedes park.
+// Go straight to sleep between jobs instead of spinning for 200 us.
+const SPIN: Duration = Duration::ZERO;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const SPIN: Duration = Duration::from_micros(200);
 
 type Job = *const (dyn Fn(usize) + Sync);

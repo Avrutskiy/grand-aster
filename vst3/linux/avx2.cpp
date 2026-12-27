@@ -1,4 +1,5 @@
 #include "dispatch.hpp"
+#include "worker.hpp"
 #include <immintrin.h>
 #include <openssl/sha.h>
 #include <algorithm>
@@ -27,5 +28,6 @@
 // Keep all private types (including the FFT and mechanics) local to this
 // backend. Load the standard headers above, outside the backend namespace.
 namespace aster_x86 {
+using AlignedFloats = std::vector<float, Eigen::aligned_allocator<float>>;
 #include "x86/native/engine.cpp"
 }

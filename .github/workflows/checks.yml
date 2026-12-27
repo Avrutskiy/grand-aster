@@ -38,6 +38,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev libssl-dev
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.sh --package
+      - name: Compare AVX2 and generic wire output across buffer splits
+        if: matrix.runner == 'ubuntu-22.04'
+        run: cargo test --release --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast modal::tests::wire_tiles_match_generic_at_split_points
       - name: Check portable x86 renderer in the same VST3
         if: matrix.runner == 'ubuntu-22.04'
         run: python3 tests/linux_dispatch.py build/vst-linux/aster-check build/vst-linux/VST3/Release/GrandAster.vst3

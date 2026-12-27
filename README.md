@@ -10,7 +10,7 @@ Grand Aster is a physically modeled stereo grand piano. Each MIDI strike sets th
 | --- | --- | --- |
 | Mac disk image | AUv2 and VST3 | Apple Silicon, macOS 26 or later |
 | Windows preview | VST3 | Windows 10 or 11 x64, AVX2 and FMA |
-| [Linux x86-64 preview](https://github.com/Avrutskiy/grand-aster/releases/tag/v0.1.0-rc.6-linux.1) | VST3 | AVX2 and FMA for acceleration, portable fallback |
+| [Linux x86-64 preview](https://github.com/Avrutskiy/grand-aster/releases/tag/v0.1.0-rc.6-linux.2) | VST3 | AVX2 and FMA for acceleration, portable fallback |
 | [Linux ARM64 preview](https://github.com/Avrutskiy/grand-aster/releases/download/v0.1.0-rc.6/Grand-Aster-0.1.0-rc.6-Linux-aarch64-VST3-preview-20261207.tar.gz) | VST3 | ARM64, portable renderer |
 
 Quit your audio applications before installing. On Mac, open the disk image and copy `GrandAster.component` to `~/Library/Audio/Plug-Ins/Components/` or `GrandAster.vst3` to `~/Library/Audio/Plug-Ins/VST3/`. Use Finder’s **Go → Go to Folder** to reach these folders. The Mac builds are ad hoc signed and have not been notarized. macOS may block downloaded copies. You can build the source locally.

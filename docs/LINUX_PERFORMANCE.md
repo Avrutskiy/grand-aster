@@ -6,7 +6,26 @@ The x86-64 build now checks for AVX2 and FMA when constructing an instrument. Th
 
 The [Linux preparation step](../vst3/linux/prepare.cmake) creates a separate copy of the [verified x86 sources](../vst3/windows/prepare.cmake) in the CMake build directory and applies the Linux bindings there. Windows retains its own source hashes and scheduling policy. ARM64 and x86-64 without both features keep the original portable renderer. Set `ASTER_FORCE_PORTABLE=1` before starting the host to compare with the original Linux path.
 
-## Measurements
+## Real-time CPU tuning in rc.6-linux.2
+
+The Linux x86-64 string renderer now detects AVX2 at runtime and works in 32-frame tiles. It preserves the order of the oscillator updates and the sums. The projection loop keeps its four rows of partial sums in registers. The renderer aligns the wire scratch space, projection weights and damping matrices for vector access. Idle voice helpers park immediately between jobs.
+
+On the accelerated path, the plugin requests full CPU capacity while its private workers are runnable. Short bursts of periodic work can otherwise leave the processor running at low frequency. This Linux utilization hint can increase power draw. It leaves the host thread, scheduling policy, priority, CPU affinity and system governor alone. The request is best effort and skips workers with a non-default utilization range. Set `ASTER_NO_CPU_HINT=1` before launching the host to disable the request. The string renderer checks AVX2 independently of the native backend selected by `ASTER_FORCE_PORTABLE`.
+
+The comparison used a software VST3 host on Ubuntu 24.04 with two Xeon E5-2690 v4 processors. Each run played the same 142-second timeline at 48 kHz with 512-frame buffers. Average cores are measured as process CPU seconds divided by audio seconds, excluding initialization. A missed deadline means the callback finished after its scheduled buffer ended. Workers can run between callbacks.
+
+| CPU allocation | Build | Average cores | Longest callback | Processing overruns | Missed deadlines |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unrestricted | rc.6-linux.1 | 6.377 | 0.470 ms | 0 | 0 / 13,313 |
+| Unrestricted | Tuned | 3.632 | 0.089 ms | 0 | 0 / 13,313 |
+| Six physical cores | rc.6-linux.1 | 4.758 | 19.123 ms | 480 | 846 / 13,313 |
+| Six physical cores | Tuned | 3.527 | 1.442 ms | 0 | 0 / 13,313 |
+
+The six-core test restricted only the benchmark process with `taskset -c 0-5`. The plugin does not pin threads. Each row represents one run. The unrestricted CPU reduction was 43.0%. The result depends on the processor, its frequency policy and other work on the machine. CPU time does not measure energy use.
+
+All four captures matched byte for byte, as did the separate six-strike pedal and reset test against rc.6-linux.1. With 256-frame buffers on the unrestricted machine, the tuned build averaged 3.589 cores and met all 26,625 deadlines. Every sample in the common 142 seconds matched the 512-frame run. Latency remained 1,056 samples at 48 kHz. These software-host results do not establish device underrun rates in a DAW.
+
+## Original preview and rc.6-linux.1 measurements
 
 Ubuntu 24.04, two Xeon E5-2690 v4 processors, 48 kHz, stereo float32, 512 frames per callback. The VST3 software host used the [same 142-second timeline](CPU_INSTRUMENT_DESIGN.md) with 2,124 strikes, 6,863 events and a final padded buffer. Each column describes one run per test. Other test jobs overlapped parts of these measurements. The final runs used the default scheduler without affinity changes. Wall time excludes initialization.
 

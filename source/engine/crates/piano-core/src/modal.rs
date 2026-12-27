@@ -206,7 +206,10 @@ pub struct ModeTable {
 }
 
 type WireWeights = [[[f32; LANES]; 4]; 3];
-type WireSums = [[[f32; LANES]; 2]; 3];
+// Keep the two 8-lane AVX loads in each row within cache lines.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), repr(align(32)))]
+struct WireSums([[[f32; LANES]; 2]; 3]);
 
 pub(crate) struct WireOutputTable {
     weights: Vec<WireWeights>,
@@ -267,7 +270,7 @@ pub(crate) struct WireScratch(Vec<WireSums>);
 
 impl WireScratch {
     pub(crate) fn new(frames: usize) -> Self {
-        Self(vec![[[[0.0; LANES]; 2]; 3]; frames])
+        Self(vec![WireSums::default(); frames])
     }
 }
 
@@ -641,27 +644,42 @@ impl ModalBank {
     }
 
     fn process_wires<const W: usize>(&mut self, table: &WireOutputTable, scratch: &mut WireScratch, bridge: &mut [[f32; 3]], front: &mut [[f32; 3]]) {
-        #[cfg(target_os = "windows")]
-        let tile = 32;
-        #[cfg(not(target_os = "windows"))]
-        let tile = bridge.len().max(1);
+        #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+        if self.isa != Isa::Generic && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU and OS support AVX2. All other builds retain
+            // the baseline arithmetic and the original frame order.
+            return unsafe { self.process_wires_avx2::<W>(table, scratch, bridge, front) };
+        }
+        self.wire_tiles::<W, false>(table, scratch, bridge, front);
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn process_wires_avx2<const W: usize>(&mut self, table: &WireOutputTable, scratch: &mut WireScratch, bridge: &mut [[f32; 3]], front: &mut [[f32; 3]]) {
+        self.wire_tiles::<W, true>(table, scratch, bridge, front);
+    }
+
+    #[inline(always)]
+    fn wire_tiles<const W: usize, const AVX: bool>(&mut self, table: &WireOutputTable, scratch: &mut WireScratch, bridge: &mut [[f32; 3]], front: &mut [[f32; 3]]) {
+        // A 32-frame tile keeps the six running wire sums in L1.
+        let tile = if AVX || cfg!(windows) { 32 } else { bridge.len().max(1) };
         let chunks = &mut self.chunks[..self.n_modes.div_ceil(LANES)];
         // Advance the same oscillator states and accumulate modes in the
         // original order. Keep the per-sample sums in L1 across mode chunks.
         for (bridge, front) in bridge.chunks_mut(tile).zip(front.chunks_mut(tile)) {
             let sums = &mut scratch.0[..bridge.len()];
-            sums.fill([[[0.0; LANES]; 2]; 3]);
+            sums.fill(WireSums::default());
             let prefix = table.prefix.min(chunks.len());
             let shared = if prefix >= 3 { prefix } else { 0 };
             if shared > 0 {
                 let signs = table.signs[0].as_ref().unwrap();
                 for (chunk, weights) in chunks[..shared].iter_mut().zip(&table.weights) {
-                    wire_shared::<W, true>(chunk, weights, signs, sums);
+                    wire_shared::<W, true, AVX>(chunk, weights, signs, sums);
                 }
                 // Addition commutes with sign inversion in round-to-nearest,
                 // apart from the sign of a numeric zero. Output rows start at +0.
                 for sample in &mut *sums {
-                    for [bridge, front] in &mut sample[..W] {
+                    for [bridge, front] in &mut sample.0[..W] {
                         for i in 0..LANES {
                             front[i] = f32::from_bits(bridge[i].to_bits() ^ signs[i]);
                         }
@@ -670,7 +688,7 @@ impl ModalBank {
             }
             for (index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(shared) {
                 if let Some(signs) = &table.signs[index] {
-                    wire_shared::<W, false>(chunk, weights, signs, sums);
+                    wire_shared::<W, false, AVX>(chunk, weights, signs, sums);
                     continue;
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -678,14 +696,15 @@ impl ModalBank {
                 #[cfg(not(target_arch = "aarch64"))]
                 wire_chunk::<W, [f32; LANES]>(chunk, weights, sums);
             }
-            #[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
-            let (bridge, front, sums) = {
+            #[cfg(target_arch = "x86_64")]
+            let (bridge, front, sums) = if AVX {
                 let full = (sums.len() / 8) * 8;
                 for j in (0..full).step_by(8) {
                     let block: &[WireSums; 8] = (&sums[j..j+8]).try_into().unwrap();
                     for wire in 0..W {
-                        let b = wire_fold8(block, wire, 0);
-                        let a = wire_fold8(block, wire, 1);
+                        // SAFETY: only process_wires_avx2 selects AVX.
+                        let b = unsafe { wire_fold8(block, wire, 0) };
+                        let a = unsafe { wire_fold8(block, wire, 1) };
                         for f in 0..8 {
                             bridge[j+f][wire] += b[f];
                             front[j+f][wire] += a[f];
@@ -693,11 +712,11 @@ impl ModalBank {
                     }
                 }
                 (&mut bridge[full..], &mut front[full..], &mut sums[full..])
-            };
+            } else { (bridge, front, sums) };
             for ((b, a), sums) in bridge.iter_mut().zip(front).zip(sums) {
                 for wire in 0..W {
-                    b[wire] += sums[wire][0].iter().sum::<f32>();
-                    a[wire] += sums[wire][1].iter().sum::<f32>();
+                    b[wire] += sums.0[wire][0].iter().sum::<f32>();
+                    a[wire] += sums.0[wire][1].iter().sum::<f32>();
                 }
             }
         }
@@ -775,10 +794,11 @@ impl ModalBank {
 
 // One AVX2 half at a time leaves room for the poles, states, sign mask
 // and three complex projections. Keep separate non-fused products.
-#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
-fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums]) {
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wire_shared_avx2<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums]) {
     use std::arch::x86_64::*;
-    // SAFETY: AVX2 required at build time. All loads/stores span 8 of 16 lanes.
+    // SAFETY: AVX2 checked by process_wires. All loads/stores span 8 of 16 lanes.
     unsafe {
         for h in [0, 8] {
             let pr = _mm256_loadu_ps(chunk.pr.as_ptr().add(h));
@@ -795,7 +815,7 @@ fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut Chunk, weigh
                 zi = i;
                 for j in 0..W {
                     let v = _mm256_sub_ps(_mm256_mul_ps(br[j], r), _mm256_mul_ps(bi[j], i));
-                    let [b, a] = &mut sample[j];
+                    let [b, a] = &mut sample.0[j];
                     let b = b.as_mut_ptr().add(h);
                     let a = a.as_mut_ptr().add(h);
                     _mm256_storeu_ps(b, _mm256_add_ps(_mm256_loadu_ps(b), v));
@@ -810,11 +830,15 @@ fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut Chunk, weigh
 
 // Preserve the two separate products in each complex projection on NEON
 // and scalar targets. Only table-certified sign bits are shared.
-#[cfg(not(all(windows, target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
-fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(
+fn wire_shared<const W: usize, const BRIDGE_ONLY: bool, const AVX: bool>(
     chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if AVX {
+        // SAFETY: only process_wires_avx2 selects AVX.
+        return unsafe { wire_shared_avx2::<W, BRIDGE_ONLY>(chunk, weights, signs, sums) };
+    }
     #[cfg(target_arch = "aarch64")]
     type V = crate::simd::arm::N;
     #[cfg(not(target_arch = "aarch64"))]
@@ -829,7 +853,7 @@ fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(
         for wire in 0..W {
             let [br, bi, _, _] = &weights[wire];
             let out = V::ld(br).mul(r).sub(V::ld(bi).mul(i));
-            let [bridge, front] = &mut sample[wire];
+            let [bridge, front] = &mut sample.0[wire];
             V::ld(bridge).add(out).st(bridge);
             if !BRIDGE_ONLY {
                 let mut lanes = [0.0; LANES];
@@ -845,15 +869,15 @@ fn wire_shared<const W: usize, const BRIDGE_ONLY: bool>(
 }
 
 // Transpose across eight frames so each lane retains the scalar fold order.
-#[cfg(all(windows, target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn wire_fold8(s: &[WireSums; 8], wire: usize, end: usize) -> [f32; 8] {
+unsafe fn wire_fold8(s: &[WireSums; 8], wire: usize, end: usize) -> [f32; 8] {
     use std::arch::x86_64::*;
-    // SAFETY: AVX2 required at build time. Both halves lie within 16 lanes.
+    // SAFETY: AVX2 checked by process_wires. Both halves lie within 16 lanes.
     unsafe {
         let mut out = _mm256_set1_ps(-0.0);
         for h in [0, 8] {
-            let y: [__m256; 8] = std::array::from_fn(|j| _mm256_loadu_ps(s[j][wire][end].as_ptr().add(h)));
+            let y: [__m256; 8] = std::array::from_fn(|j| _mm256_loadu_ps(s[j].0[wire][end].as_ptr().add(h)));
             let mut col = [_mm256_setzero_ps(); 8];
             for k in [0,4] {
                 let a = _mm256_unpacklo_ps(y[k], y[k+1]);
@@ -889,7 +913,7 @@ fn wire_chunk<const W: usize, V: V16>(chunk: &mut Chunk, weights: &WireWeights, 
         zi = i;
         for wire in 0..W {
             let [br, bi, ar, ai] = &weights[wire];
-            let [b, a] = &mut sample[wire];
+            let [b, a] = &mut sample.0[wire];
             V::ld(b).add(V::ld(br).mul(r).sub(V::ld(bi).mul(i))).st(b);
             V::ld(a).add(V::ld(ar).mul(r).sub(V::ld(ai).mul(i))).st(a);
         }
@@ -1162,6 +1186,38 @@ mod tests {
         b.set_group(group);
         b.set_modes((1..=150).map(|k| ModeSpec { damp_w: 0.2 * k as f64, ..ModeSpec::driven(27.5 * k as f64, 0.5 + 0.01 * k as f64, 1e-3) }));
         b
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn wire_tiles_match_generic_at_split_points() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for wires in 1..=3 {
+            // Shared sign prefix, per-chunk signs and independent projections.
+            let modes: Vec<_> = (0..150).map(|i| std::array::from_fn(|w| {
+                let x = (1 + i + w) as f32 * 0.001;
+                let scale = if i < 64 { 1.0 } else if i < 112 { -1.0 } else { 0.75 };
+                [x, -2.0 * x, scale * x, scale * -2.0 * x]
+            })).collect();
+            let table = WireOutputTable::new(&modes, wires);
+            assert_eq!(table.prefix, 4);
+            let run = |isa| {
+                let mut bank = bank(isa, 1);
+                bank.process(Some(&[1.0]), &mut [0.0]);
+                let mut scratch = WireScratch::new(128);
+                let mut result = Vec::new();
+                for n in [1, 7, 8, 31, 32, 33, 63, 95, 128] {
+                    let mut b = vec![[0.01; 3]; n];
+                    let mut a = vec![[-0.02; 3]; n];
+                    bank.process_wire_outputs(&table, &mut scratch, &mut b, &mut a);
+                    result.extend(b.into_iter().chain(a).flatten().map(f32::to_bits));
+                }
+                result
+            };
+            assert_eq!(run(Isa::Generic), run(Isa::Avx2));
+        }
     }
 
     #[test]

@@ -61,6 +61,19 @@ pub unsafe extern "C" fn wire_create(
     workers: usize,
     live: bool,
 ) -> *mut Session {
+    unsafe { wire_create_with_init(ids, n, workers, live, None) }
+}
+
+// The loader is a private thread. Linux workers inherit its capacity hint,
+// so the host thread never has to change its own scheduling attributes.
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), unsafe(no_mangle))]
+unsafe extern "C" fn wire_create_with_init(
+    ids: *const u32,
+    n: usize,
+    workers: usize,
+    live: bool,
+    prepare: Option<extern "C" fn()>,
+) -> *mut Session {
     catch_unwind(|| {
         let fail = std::ptr::null_mut();
         if ids.is_null() || n == 0 || n > 528 || !(1..=8).contains(&workers) {
@@ -81,6 +94,9 @@ pub unsafe extern "C" fn wire_create(
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let model = toml::from_str(include_str!("../model/276a.toml")).ok()?;
+                if let Some(init) = prepare {
+                    init();
+                }
                 let source = WireSource::with_workers(model, 128, workers, live).ok()?;
                 Some(Box::new(Session {
                     source,
