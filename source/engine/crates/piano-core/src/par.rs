@@ -6,7 +6,6 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 /// Prepare independent keys in parallel and return them in input order.
 pub fn map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
@@ -53,15 +52,6 @@ pub fn map_limited<T: Send, F: Fn(usize) -> T + Sync>(n: usize, limit: usize, f:
         .map(|v| v.expect("every item mapped"))
         .collect()
 }
-
-/// How long an idle worker spins before parking: covers the gap between
-/// the sub-blocks of one host buffer, not the wait for the next buffer.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-// Linux retains an unpark token even when the signal precedes park.
-// Go straight to sleep between jobs instead of spinning for 200 us.
-const SPIN: Duration = Duration::ZERO;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-const SPIN: Duration = Duration::from_micros(200);
 
 type Job = *const (dyn Fn(usize) + Sync);
 
@@ -220,17 +210,14 @@ fn worker(sh: &Shared) {
     let _ftz = crate::denormal::DenormalGuard::new();
     let mut seen = 0u64;
     loop {
-        let t = Instant::now();
         let generation = loop {
             let g = sh.ticket.load(Ordering::Acquire) >> 32;
             if g != seen || sh.stop.load(Ordering::Relaxed) {
                 break g;
             }
-            if t.elapsed() < SPIN {
-                std::hint::spin_loop();
-            } else {
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
+            // The unpark token survives a wake between the ticket check
+            // and park. Recheck after spurious wakes and on shutdown.
+            std::thread::park();
         };
         if sh.stop.load(Ordering::Relaxed) {
             return;

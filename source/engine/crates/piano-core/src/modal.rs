@@ -668,27 +668,42 @@ impl ModalBank {
         // original order. Keep the per-sample sums in L1 across mode chunks.
         for (bridge, front) in bridge.chunks_mut(tile).zip(front.chunks_mut(tile)) {
             let sums = &mut scratch.0[..bridge.len()];
-            sums.fill(WireSums::default());
             let prefix = table.prefix.min(chunks.len());
             let shared = if prefix >= 3 { prefix } else { 0 };
+            // On ARM, initialize sums in the first eligible projection. The
+            // prefix path overwrites all front lanes after the bridge pass.
+            #[cfg(not(target_arch = "aarch64"))]
+            let first = 0;
+            #[cfg(target_arch = "aarch64")]
+            let first = if let (Some(chunk), Some(Some(signs))) = (chunks.first_mut(), table.signs.first()) {
+                if shared > 0 {
+                    wire_shared::<W, true, AVX, true>(chunk, &table.weights[0], signs, sums);
+                } else {
+                    wire_shared::<W, false, AVX, true>(chunk, &table.weights[0], signs, sums);
+                }
+                1
+            } else {
+                0
+            };
+            if first == 0 {
+                sums.fill(WireSums::default());
+            }
             if shared > 0 {
                 let signs = table.signs[0].as_ref().unwrap();
-                for (chunk, weights) in chunks[..shared].iter_mut().zip(&table.weights) {
-                    wire_shared::<W, true, AVX>(chunk, weights, signs, sums);
+                for (chunk, weights) in chunks[first..shared].iter_mut().zip(&table.weights[first..]) {
+                    wire_shared::<W, true, AVX, false>(chunk, weights, signs, sums);
                 }
                 // Addition commutes with sign inversion in round-to-nearest,
                 // apart from the sign of a numeric zero. Output rows start at +0.
                 for sample in &mut *sums {
                     for [bridge, front] in &mut sample.0[..W] {
-                        for i in 0..LANES {
-                            front[i] = f32::from_bits(bridge[i].to_bits() ^ signs[i]);
-                        }
+                        *front = std::array::from_fn(|i| f32::from_bits(bridge[i].to_bits() ^ signs[i]));
                     }
                 }
             }
-            for (index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(shared) {
+            for (index, (chunk, weights)) in chunks.iter_mut().zip(&table.weights).enumerate().skip(first.max(shared)) {
                 if let Some(signs) = &table.signs[index] {
-                    wire_shared::<W, false, AVX>(chunk, weights, signs, sums);
+                    wire_shared::<W, false, AVX, false>(chunk, weights, signs, sums);
                     continue;
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -713,6 +728,18 @@ impl ModalBank {
                 }
                 (&mut bridge[full..], &mut front[full..], &mut sums[full..])
             } else { (bridge, front, sums) };
+            #[cfg(target_arch = "aarch64")]
+            let (bridge, front, sums) = {
+                let full = sums.len() / 4 * 4;
+                for ((b, a), s) in bridge.as_chunks_mut::<4>().0.iter_mut()
+                    .zip(front.as_chunks_mut::<4>().0)
+                    .zip(sums.as_chunks::<4>().0)
+                {
+                    wire_store4::<W>(b, s, 0);
+                    wire_store4::<W>(a, s, 1);
+                }
+                (&mut bridge[full..], &mut front[full..], &mut sums[full..])
+            };
             for ((b, a), sums) in bridge.iter_mut().zip(front).zip(sums) {
                 for wire in 0..W {
                     b[wire] += sums.0[wire][0].iter().sum::<f32>();
@@ -831,7 +858,7 @@ unsafe fn wire_shared_avx2<const W: usize, const BRIDGE_ONLY: bool>(chunk: &mut 
 // Preserve the two separate products in each complex projection on NEON
 // and scalar targets. Only table-certified sign bits are shared.
 #[inline(always)]
-fn wire_shared<const W: usize, const BRIDGE_ONLY: bool, const AVX: bool>(
+fn wire_shared<const W: usize, const BRIDGE_ONLY: bool, const AVX: bool, const FIRST: bool>(
     chunk: &mut Chunk, weights: &WireWeights, signs: &[u32; LANES], sums: &mut [WireSums],
 ) {
     #[cfg(target_arch = "x86_64")]
@@ -854,18 +881,64 @@ fn wire_shared<const W: usize, const BRIDGE_ONLY: bool, const AVX: bool>(
             let [br, bi, _, _] = &weights[wire];
             let out = V::ld(br).mul(r).sub(V::ld(bi).mul(i));
             let [bridge, front] = &mut sample.0[wire];
-            V::ld(bridge).add(out).st(bridge);
+            let old = if FIRST { V::zero() } else { V::ld(bridge) };
+            old.add(out).st(bridge);
             if !BRIDGE_ONLY {
                 let mut lanes = [0.0; LANES];
                 out.st(&mut lanes);
                 for l in 0..LANES {
-                    front[l] += f32::from_bits(lanes[l].to_bits() ^ signs[l]);
+                    let old = if FIRST { 0.0 } else { front[l] };
+                    front[l] = old + f32::from_bits(lanes[l].to_bits() ^ signs[l]);
                 }
             }
         }
     }
     zr.st(&mut chunk.zr);
     zi.st(&mut chunk.zi);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn wire_store4<const W: usize>(dest: &mut [[f32; 3]; 4], s: &[WireSums; 4], end: usize) {
+    use std::arch::aarch64::*;
+    // SAFETY: AArch64 includes NEON. The four interleaved frames contain
+    // exactly 12 consecutive floats. Unused wire slots pass through untouched.
+    unsafe {
+        let p = dest.as_mut_ptr().cast::<f32>();
+        let mut d = vld3q_f32(p);
+        d.0 = vaddq_f32(d.0, wire_fold4(s, 0, end));
+        if W >= 2 {
+            d.1 = vaddq_f32(d.1, wire_fold4(s, 1, end));
+        }
+        if W >= 3 {
+            d.2 = vaddq_f32(d.2, wire_fold4(s, 2, end));
+        }
+        vst3q_f32(p, d);
+    }
+}
+
+// Transpose four frames at a time. Each SIMD lane accumulates modes 0..15
+// in the same order as the scalar tail, including its initial negative zero.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn wire_fold4(s: &[WireSums; 4], wire: usize, end: usize) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: AArch64 includes NEON. Each load stays within one LANES row.
+    unsafe {
+        let mut sum = vdupq_n_f32(-0.0);
+        for offset in (0..LANES).step_by(4) {
+            let [a, b, c, d] = std::array::from_fn(|t| {
+                vld1q_f32(s[t].0[wire][end].as_ptr().add(offset))
+            });
+            let ab = vtrnq_f32(a, b);
+            let cd = vtrnq_f32(c, d);
+            sum = vaddq_f32(sum, vcombine_f32(vget_low_f32(ab.0), vget_low_f32(cd.0)));
+            sum = vaddq_f32(sum, vcombine_f32(vget_low_f32(ab.1), vget_low_f32(cd.1)));
+            sum = vaddq_f32(sum, vcombine_f32(vget_high_f32(ab.0), vget_high_f32(cd.0)));
+            sum = vaddq_f32(sum, vcombine_f32(vget_high_f32(ab.1), vget_high_f32(cd.1)));
+        }
+        sum
+    }
 }
 
 // Transpose across eight frames so each lane retains the scalar fold order.
@@ -1446,5 +1519,50 @@ mod tests {
         b.process(Some(&x), &mut out);
         b.set_modes([]);
         assert_eq!(b.energy(), 0.0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_wire_sums_match_scalar_projection_and_state() {
+        fn check<const W: usize>(count: usize, prefix: usize) {
+            // Shared signs, a sign change, then independent wire ends.
+            let modes: Vec<_> = (0..count).map(|i| std::array::from_fn(|w| {
+                let x = (1 + i + w) as f32 * 0.001;
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let scale = if i < prefix { sign } else if i < 112 && prefix > 0 { -sign } else { 0.75 };
+                [x, -2.0 * x, scale * x, scale * -2.0 * x]
+            })).collect();
+            let table = WireOutputTable::new(&modes, W);
+            let mut active = bank(Isa::Generic, 1);
+            active.set_active_len(count);
+            active.process(Some(&[1.0]), &mut [0.0]);
+            let mut scalar = active.chunks[..count.div_ceil(LANES)].to_vec();
+            let mut scratch = WireScratch::new(128);
+            for n in [128, 1, 2, 3, 4, 7, 8, 31, 32, 63, 64, 95] {
+                let mut sums = vec![WireSums::default(); n];
+                for (chunk, weights) in scalar.iter_mut().zip(&table.weights) {
+                    wire_chunk::<W, [f32; LANES]>(chunk, weights, &mut sums);
+                }
+                let mut bridge = vec![[0.01; 3]; n];
+                let mut front = vec![[-0.02; 3]; n];
+                active.process_wire_outputs(&table, &mut scratch, &mut bridge, &mut front);
+                for t in 0..n {
+                    for w in 0..3 {
+                        let [b, f] = &sums[t].0[w];
+                        assert_eq!(bridge[t][w].to_bits(), (0.01 + b.iter().sum::<f32>()).to_bits());
+                        assert_eq!(front[t][w].to_bits(), (-0.02 + f.iter().sum::<f32>()).to_bits());
+                    }
+                }
+                for (chunk, expected) in active.chunks.iter().zip(&scalar) {
+                    assert_eq!(chunk.zr.map(f32::to_bits), expected.zr.map(f32::to_bits));
+                    assert_eq!(chunk.zi.map(f32::to_bits), expected.zi.map(f32::to_bits));
+                }
+            }
+        }
+        for (count, prefix) in [(0, 0), (13, 13), (31, 31), (54, 54), (150, 16), (150, 64), (150, 0)] {
+            check::<1>(count, prefix);
+            check::<2>(count, prefix);
+            check::<3>(count, prefix);
+        }
     }
 }

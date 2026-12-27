@@ -1,4 +1,4 @@
-"""Verify an RC6 distribution bundle against the qualified instrument and bank."""
+"""Verify a published Grand Aster bundle against its machine code and model bank."""
 import argparse
 import hashlib
 import plistlib
@@ -7,10 +7,21 @@ from pathlib import Path
 
 # Hashes of the executable instruction sections of the performance-qualified
 # Windows trial 19 and Mac trial 20. Signing and version metadata live outside.
-CODE = {
+RC6_CODE = {
     "windows-vst": "507d990554adb850b539ca22ec1b8d9d9893bdd0702cbcd086bc048e0581b4c3",
     "mac-au": "43508e4675f8201f8fbf28f77b078823bd639bcc1f44d2d77f4bf870c6f03360",
     "mac-vst": "07adb599ef8b3510f313d16a2dbbc89c21a77284b3161e2062065df5cdfbceb3",
+}
+
+
+# RC7 checks the text section on Mac and Windows, and the complete stripped ELF
+# on Linux. Independent local builds may differ with compiler and SDK versions.
+CODE = {
+    "windows-vst": "ae549af02831aeeb536ecb78d4e8fe028ae8f8bacff1a501d42507ee3d6846ad",
+    "mac-au": "09d0e4b65e873ad9b45dc43a066d27fd5399e06858ce0929a5be05f74ea051a5",
+    "mac-vst": "19a43c4eb17ac6589689af7e17570dce1fb8cc7fa7d0bc73805b68bf62d36d21",
+    "linux-x86_64": "d64667b07d7ddb36d1d4d41f6e4dcacaf3d8afb4046147e8f84022aa506b6181",
+    "linux-aarch64": "a5121baa272863f40fbfac04b1d28369a97a96ad0d59184a0d8589fe9e81d0c4",
 }
 
 
@@ -44,19 +55,34 @@ def instructions(data, windows):
     raise ValueError("Missing executable instruction section")
 
 
-def verify(platform, bundle):
+def verify(platform, bundle, rc6=False):
     contents = bundle / "Contents"
-    windows = platform == "windows-vst"
-    executable = contents / ("x86_64-win/GrandAster.vst3" if windows else "MacOS/GrandAster")
-    data = executable.read_bytes()
-    if hashlib.sha256(instructions(data, windows)).hexdigest() != CODE[platform]:
-        raise ValueError(f"{platform} differs from its performance-qualified machine code")
+    expected_code = RC6_CODE if rc6 else CODE
+    if platform not in expected_code:
+        raise ValueError(f"No RC6 reference for {platform}")
+    if platform.startswith("linux-"):
+        arch = platform.split("-", 1)[1]
+        data = (contents / f"{arch}-linux/GrandAster.so").read_bytes()
+        code = data
+    else:
+        windows = platform == "windows-vst"
+        executable = contents / ("x86_64-win/GrandAster.vst3" if windows else "MacOS/GrandAster")
+        data = executable.read_bytes()
+        code = instructions(data, windows)
+    if hashlib.sha256(code).hexdigest() != expected_code[platform]:
+        raise ValueError(f"{platform} differs from its release machine code")
     if platform == "mac-au":
         info = plistlib.loads((contents / "Info.plist").read_bytes())
-        if (info["CFBundleVersion"], info["AudioComponents"][0]["version"]) != ("260", 260):
+        build = 260 if rc6 else 261
+        if (info["CFBundleVersion"], info["AudioComponents"][0]["version"]) != (str(build), build):
             raise ValueError("Wrong Audio Unit build")
-    elif b"0.1.0-rc.6\0" not in data:
+    elif (b"0.1.0-rc.6\0" if rc6 else b"0.1.0-rc.7\0") not in data:
         raise ValueError("Wrong VST3 version")
+    if platform == "mac-vst" and not rc6:
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        if (info["CFBundleVersion"], info["CFBundleIdentifier"]) != (
+                "261", "io.github.avrutskiy.GrandAster.vst3"):
+            raise ValueError("Wrong Mac VST3 build")
 
     manifest = Path(__file__).resolve().parents[1] / "model.sha256"
     for line in manifest.read_text().splitlines():
@@ -71,12 +97,13 @@ def verify(platform, bundle):
                 raise ValueError(f"Missing embedded model input: {path}")
         if hashlib.sha256(payload).hexdigest() != expected:
             raise ValueError(f"Wrong model resource: {resource.name}")
-    print(f"{platform}: qualified instructions, RC6 version and model data verified")
+    print(f"{platform}: machine code, version and model data verified")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=CODE)
     parser.add_argument("bundle", type=Path)
+    parser.add_argument("--rc6", action="store_true", help="use the archived Mac or Windows RC6 reference")
     args = parser.parse_args()
-    verify(args.platform, args.bundle)
+    verify(args.platform, args.bundle, args.rc6)

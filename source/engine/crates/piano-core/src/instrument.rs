@@ -43,13 +43,24 @@ impl Instrument {
     }
 
     pub fn with_resolution(model: PianoModel, sample_rate: f64, res: Resolution) -> Self {
+        Self::prepare(model, sample_rate, res, false)
+    }
+
+    /// The external receiver consumes primary front and bridge forces only.
+    /// Keep the loaded body and frame in the coupled string calculation. Skip
+    /// the second acoustic renderer and the return from that renderer.
+    pub(crate) fn for_wire_source(model: PianoModel, sample_rate: f64) -> Self {
+        Self::prepare(model, sample_rate, Resolution::DEFAULT, true)
+    }
+
+    fn prepare(model: PianoModel, sample_rate: f64, res: Resolution, wires_only: bool) -> Self {
         // The musician's controls applied, microphones in metres from here on
         // (the engine's room uses them too).
         let source = model;
         let model = model.with_macros();
         let model = PianoModel { soundboard: model.soundboard.map(|s| s.resolved()), ..model };
         let sb = model.board();
-        let modes = sb.as_ref().filter(|s| s.params.radiate).map(|s| board::board_modes(s, sample_rate));
+        let modes = sb.as_ref().filter(|s| !wires_only && s.params.radiate).map(|s| board::board_modes(s, sample_rate));
         let low = sb
             .as_ref()
             .zip(modes.as_ref())
@@ -62,6 +73,12 @@ impl Instrument {
             .filter(|s| s.params.radiate && model.frame.enabled)
             .and_then(|s| crate::structure::FrameAdmittance::new(&model.frame, &s.params));
         let mut table = PianoTable::with_resolution(&model, sb.as_ref(), modes.as_deref(), low.as_ref(), frame_y.as_ref(), sample_rate, res);
+        if wires_only {
+            return Self {
+                model, source, sample_rate, table, board: None, low: None, frame: None,
+                rim: None, rear: None, zones: None, noise_paths: Vec::new(),
+            };
+        }
         let rendered = sb.as_ref().zip(modes.as_ref());
         let frame = rendered
             .filter(|(s,_)| model.frame.enabled && !s.params.donor_routes)

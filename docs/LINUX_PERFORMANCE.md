@@ -1,10 +1,12 @@
 # Linux VST3 performance
 
+These measurements cover RC6 through rc.6-linux.2. [RC7](RELEASE_RC7.md) retains AVX2 dispatch, accelerates activation and splits the portable renderer’s pickup work across three workers. See the [follow-up benchmarks](NATIVE_MEASUREMENTS.md).
+
 The original Linux preview used the portable renderer on every processor. Its last worker ran the stereo correction and microphone projection in sequence. That worker occupied a full logical CPU throughout the dense test. More available cores could not help that serial path.
 
 The x86-64 build now checks for AVX2 and FMA when constructing an instrument. The accelerated path uses the hash-verified x86 kernels for force conversion, projection, damper updates, tiled mechanics, convolution and microphone pickup. Correction and pickup run independently and the block becomes readable when both finish. Linux uses C++ semaphores, OpenSSL for model verification and normal OS scheduling. The Linux host adapter and Rust source remain shared. Only the specialized translation unit uses AVX2 compiler flags.
 
-The [Linux preparation step](../vst3/linux/prepare.cmake) creates a separate copy of the [verified x86 sources](../vst3/windows/prepare.cmake) in the CMake build directory and applies the Linux bindings there. Windows retains its own source hashes and scheduling policy. ARM64 and x86-64 without both features keep the original portable renderer. Set `ASTER_FORCE_PORTABLE=1` before starting the host to compare with the original Linux path.
+The [Linux preparation step](../vst3/linux/prepare.cmake) creates a separate copy of the [verified x86 sources](../vst3/windows/prepare.cmake) in the CMake build directory and applies the Linux bindings there. Windows retains its own source hashes and scheduling policy. ARM64 and x86-64 without both features use the portable renderer. Set `ASTER_FORCE_PORTABLE=1` before starting the host to select that renderer on an accelerated x86-64 machine.
 
 ## Real-time CPU tuning in rc.6-linux.2
 

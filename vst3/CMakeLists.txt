@@ -85,6 +85,12 @@ elseif(APPLE)
     set_source_files_properties("${instrument}/native/engine.cpp" PROPERTIES COMPILE_OPTIONS "-ffast-math" COMPILE_DEFINITIONS PERIODIC)
     target_link_libraries(GrandAster PRIVATE "${root}/source/target/release/libaster_live_source.a" "-framework Accelerate")
     smtg_target_set_bundle(GrandAster BUNDLE_IDENTIFIER "io.github.avrutskiy.GrandAster.vst3" COMPANY_NAME "Avrutskiy")
+    # The SDK sets these on Xcode targets only. Also populate Ninja builds.
+    set_target_properties(GrandAster PROPERTIES
+        MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.avrutskiy.GrandAster.vst3"
+        MACOSX_BUNDLE_BUNDLE_NAME "Grand Aster"
+        MACOSX_BUNDLE_BUNDLE_VERSION "261"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0")
 endif()
 get_target_property(bundle GrandAster SMTG_PLUGIN_PACKAGE_PATH)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

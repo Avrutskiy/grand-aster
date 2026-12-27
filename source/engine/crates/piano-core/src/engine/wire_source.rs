@@ -3,8 +3,10 @@
 use super::{
     DenormalGuard, Engine, EngineConfig, Event, Ptr, SUB_BLOCK, TimedEvent,
 };
+use crate::instrument::Instrument;
 use crate::modal::WireScratch;
 use crate::params::PianoModel;
+use std::sync::{Arc, Mutex, Weak};
 
 // For small active sets the pool wake-up and synchronization cost more
 // than rendering the wires on the source thread. Keep helpers for dense runs.
@@ -60,10 +62,7 @@ impl WireSource {
                 .map_err(|_| "invalid key voicing")?;
         }
 
-        // First build the native coupled note tables against the approved
-        // body. The built object's acoustic renderers are outside the source
-        // path. Never remove the body from the preset sent to the table builder.
-        let mut engine = Engine::new(EngineConfig {
+        let cfg = EngineConfig {
             model,
             sample_rate: 48_000.0,
             max_block,
@@ -76,15 +75,21 @@ impl WireSource {
                 None
             },
             ..Default::default()
-        });
-        engine.board = None;
-        engine.board_low = None;
-        engine.board_top = None;
-        engine.board_sym = None;
-        engine.sympathetic_strike = None;
-        engine.frame = None;
-        engine.rim = None;
-        engine.room = None;
+        };
+        // Initialization only. Engines own all state and scratch separately.
+        // Releasing the last instance also releases its coupled note tables.
+        static TABLES: Mutex<Weak<Instrument>> = Mutex::new(Weak::new());
+        let tables = {
+            let mut slot = TABLES.lock().unwrap_or_else(|err| err.into_inner());
+            slot.upgrade()
+                .filter(|i| i.source == model && i.sample_rate == cfg.sample_rate)
+                .unwrap_or_else(|| {
+                    let inst = Arc::new(Instrument::for_wire_source(model, cfg.sample_rate));
+                    *slot = Arc::downgrade(&inst);
+                    inst
+                })
+        };
+        let mut engine = Engine::with_instrument(cfg, tables);
         for voice in &mut engine.voices {
             voice.active = false;
             voice.release_acoustic_buffers();

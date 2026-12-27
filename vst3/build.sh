@@ -24,7 +24,7 @@ Linux)
     build/vst-linux/aster-check "$bundle"
     build/vst-linux/bin/Release/validator "$bundle"
     if [ "${1:-}" = --package ]; then
-        archive="$PWD/build/Grand-Aster-0.1.0-rc.6-Linux-$arch-VST3-preview.tar.gz"
+        archive="$PWD/build/Grand-Aster-0.1.0-rc.7-Linux-$arch-VST3-preview.tar.gz"
         temporary=$(mktemp "$archive.XXXXXXXX")
         trap 'rm -f -- "$temporary"' EXIT
         tar -czf "$temporary" -C "$(dirname "$bundle")" "$(basename "$bundle")"

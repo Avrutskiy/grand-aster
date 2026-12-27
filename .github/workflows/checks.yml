@@ -1,9 +1,15 @@
 name: Plugin builds and regression tests
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
 permissions:
   contents: read
 jobs:
   mac:
+    if: github.event_name != 'release'
     runs-on: macos-15
     timeout-minutes: 35
     steps:
@@ -11,11 +17,24 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
-      - run: shasum -a 256 -c tests/mac-rc6-source.sha256
+      - run: shasum -a 256 -c tests/mac-rc7-source.sha256
       - run: ./vst3/build.sh
       - run: ./tests/run.sh
       - run: ./tests/run.sh --sleep
+      - name: Check loss and damper state, instance isolation and ARM wire sums
+        run: |
+          clang++ -O3 -mcpu=apple-m1 -ffast-math -std=c++23 -Wno-deprecated-declarations tests/clearance.cpp -framework Accelerate -o build/check-clearance
+          build/check-clearance
+          clang++ -O3 -mcpu=apple-m1 -std=c++23 -Inative tests/initialization.cpp build/engine.o source/target/release/libaster_live_source.a -framework Accelerate -framework CoreFoundation -o build/check-init
+          build/check-init assets
+          clang++ -O3 -std=c++20 -Inative tests/wire_forces.cpp source/target/release/libaster_live_source.a -framework CoreFoundation -o build/forces
+          build/forces 3 build/parallel.forces
+          build/forces 1 build/serial.forces
+          cmp build/parallel.forces build/serial.forces
+          cargo test --release -j8 --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast -- modal::tests par::tests --test-threads=1
+      - run: build/vst/aster-check "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense
   windows:
+    if: github.event_name != 'release'
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
@@ -24,6 +43,7 @@ jobs:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.ps1
+      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense
   linux:
     strategy:
       fail-fast: false
@@ -38,9 +58,27 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev libssl-dev
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.sh --package
+      - run: build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense
       - name: Compare AVX2 and generic wire output across buffer splits
         if: matrix.runner == 'ubuntu-22.04'
         run: cargo test --release --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast modal::tests::wire_tiles_match_generic_at_split_points
       - name: Check portable x86 renderer in the same VST3
         if: matrix.runner == 'ubuntu-22.04'
-        run: python3 tests/linux_dispatch.py build/vst-linux/aster-check build/vst-linux/VST3/Release/GrandAster.vst3
+        run: |
+          python3 tests/linux_dispatch.py build/vst-linux/aster-check build/vst-linux/VST3/Release/GrandAster.vst3
+          ASTER_FORCE_PORTABLE=1 build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense
+      - name: Verify the published Linux preview on its target architecture
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          arch="$(uname -m)"
+          archive="Grand-Aster-${TAG#v}-Linux-$arch-VST3-preview.tar.gz"
+          mkdir build/published
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$archive" -D build/published
+          tar -xzf "build/published/$archive" -C build/published
+          bundle="$PWD/build/published/GrandAster.vst3"
+          python3 tests/verify_release.py "linux-$arch" "$bundle"
+          build/vst-linux/aster-check "$bundle" --dense
+          build/vst-linux/bin/Release/validator "$bundle"

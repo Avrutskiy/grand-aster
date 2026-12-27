@@ -1,5 +1,8 @@
 #include "instrument.hpp"
 #include "mechanics.hpp"
+#if defined(__APPLE__) && !defined(ASTER_PORTABLE)
+#include "clearance.hpp"
+#endif
 #include "transfer.hpp"
 #ifdef _WIN32
 #include "win_workers.hpp"
@@ -28,7 +31,8 @@
 namespace poly {
 #ifdef ASTER_PORTABLE
 class WorkSignal {
-    std::counting_semaphore<64> pending{0};
+    // A dense slot can post twice to mechanics, plus a shutdown wake.
+    std::counting_semaphore<128> pending{0};
 
   public:
     void post() { pending.release(); }
@@ -66,9 +70,13 @@ struct Config {
 constexpr int ring = 32, stages = 6;
 constexpr int shift = 32;
 struct Slot {
-#ifdef _WIN32
+#ifdef ASTER_PORTABLE
+    bool splitDrive = false;
+    std::atomic<int> projected{0};
+    std::vector<float> micRows;
+#endif
     std::atomic<int> finishedOutputs{0};
-#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+#ifdef ASTER_MAC_PERIODIC_WORKERS
     bool ordinaryWorkers = false;
 #endif
     int64_t clock = 0;
@@ -85,6 +93,9 @@ struct Slot {
 #endif
     std::atomic<bool> ready{false};
     void init(Config c) {
+#ifdef ASTER_PORTABLE
+        micRows.resize(B * c.len * 2);
+#endif
         raw.resize(c.p * B);
         nonzero.resize(c.p);
         force.resize(c.p * B);
@@ -238,6 +249,9 @@ struct Pipeline {
     std::vector<Slot> slots;
     Controls control;
     Music mech;
+#if defined(__APPLE__) && !defined(ASTER_PORTABLE)
+    Clearance clearance;
+#endif
     Filter filter;
     std::vector<float> window;
     Vec packed, drives;
@@ -254,7 +268,13 @@ struct Pipeline {
     static constexpr int forceBandRows = 32;
     std::vector<std::array<int, 2>> forceBands;
 #endif
-    std::vector<float> drive32, mic32, project32, acc32, radiate32;
+    std::vector<float> drive32, mic32, project32, acc32;
+#ifdef ASTER_PORTABLE
+    static constexpr int tailRows = 48;
+    std::vector<float> tail32 = std::vector<float>(tailRows * N);
+#else
+    std::vector<float> radiate32;
+#endif
     // Ratios 343/360, 2, 180/343 give unit net rate. Every 45 blocks
     // all three phases repeat (5760 is divisible by 360). Impulse columns
     // include the initial zero extension in a separate block-zero matrix.
@@ -294,14 +314,16 @@ struct Pipeline {
         }
 #endif
     }
-    std::thread workers[stages];
-    WorkSignal work[stages], lossReady;
-    std::atomic<int> stop{0};
-#ifdef _WIN32
-    static constexpr int threads = 6;
+    // The portable Eigen pickup has a much higher cost than Accelerate.
+    // Give it two of the voice workers, staying within seven DSP threads.
+#ifdef ASTER_PORTABLE
+    static constexpr int threads = 7;
 #else
     static constexpr int threads = 5;
 #endif
+    std::thread workers[threads];
+    WorkSignal work[threads], lossReady;
+    std::atomic<int> stop{0};
     int64_t nextIn = 0, nextOut = 0;
     Pipeline(Config cfg, void *src, Generate gen, bool realtime)
         : c(cfg), source(src), generate(gen), live(realtime), slots(realtime ? 8 : ring), control(c, live),
@@ -318,7 +340,9 @@ struct Pipeline {
         mic32.assign(c.mic, c.mic + c.len * 2 * N);
         project32.resize(N * B);
         acc32.resize(N * B);
+#ifndef ASTER_PORTABLE
         radiate32.resize(B * c.len * 2);
+#endif
 #ifdef _WIN32
         pickup = std::make_unique<Pickup>(mic32.data(), c.len);
 #endif
@@ -415,6 +439,17 @@ struct Pipeline {
             std::fill(x.acc.begin(), x.acc.end(), 0.);
             return;
         }
+#ifdef ASTER_PORTABLE
+        if (count >= 40 && count >= p / 2) {
+            // Dense projection reads only immutable drive rows and this
+            // slot's forces. Give the mechanics worker a head start on the
+            // last 48 frames. It has separate scratch for pipelined blocks.
+            x.splitDrive = true;
+            work[3].post();
+            projectDense(x, 0, B - tailRows, project32.data());
+            return;
+        }
+#endif
         if (count >= 40) {
             auto force = x.force.data(), drive = drive32.data();
             int width = p;
@@ -475,11 +510,24 @@ struct Pipeline {
         cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, B, N, count, 1., packed.data(),
                     count, drives.data(), N, 0., x.acc.data(), N);
     }
+#ifdef ASTER_PORTABLE
+    void projectDense(Slot &x, int start, int count, float *scratch) {
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, count, N, c.p, 1.f,
+                    x.force.data() + start * c.p, c.p, drive32.data(), N, 0.f, scratch, N);
+        std::copy_n(scratch, count * N, x.acc.data() + start * N);
+    }
+#endif
     void advance(int64_t i, Slot &x) {
         auto run = [&](int from, int count) {
-            if (count)
-                music_block(&mech, count, c.mass, c.k, c.patterns, c.weights,
-                            x.lift.data() + 2 * c.heads * from, x.acc.data() + N * from);
+            if (!count)
+                return;
+            const auto lifter = x.lift.data() + 2 * c.heads * from;
+            auto drive = x.acc.data() + N * from;
+#if defined(__APPLE__) && !defined(ASTER_PORTABLE)
+            if (clearBlock(&mech, count, c.mass, c.k, c.patterns, c.weights, lifter, drive, clearance))
+                return;
+#endif
+            music_block(&mech, count, c.mass, c.k, c.patterns, c.weights, lifter, drive);
         };
         int t = 0;
         if (x.change >= 0) {
@@ -490,29 +538,56 @@ struct Pipeline {
         }
         run(t, B - t);
     }
-    void radiate(Slot &x) {
-        std::copy_n(x.acc.data(), B * N, acc32.data());
+    // Split only time rows, keeping the complete 1408-mode sum per row.
+    // Each worker owns a fixed row range of acc32 across all blocks.
+    bool radiate(Slot &x, int worker) {
+        int begin = 0, end = B;
+#ifdef ASTER_PORTABLE
+        // Worker 1 also handles controls. Workers 5 and 6 have no other jobs.
+        begin = worker == 1 ? 0 : worker == 5 ? 32 : 80;
+        end = worker == 1 ? 32 : worker == 5 ? 80 : B;
+        auto &rows = x.micRows;
+#else
+        (void)worker;
+        auto &rows = radiate32;
+#endif
+        std::copy_n(x.acc.data() + begin * N, (end - begin) * N, acc32.data() + begin * N);
 #ifdef _WIN32
+        if (x.reset >= 0)
+            std::fill(overlap.begin(), overlap.end(), 0);
         pickup->process(acc32.data(), overlap.data()+2*c.off);
 #else
         int width = 2 * c.len;
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, B, width, N, .08f, acc32.data(), N,
-                    mic32.data(), N, 0.f, radiate32.data(), width);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, end - begin, width, N, .08f,
+                    acc32.data() + begin * N, N, mic32.data(), N, 0.f, rows.data() + begin * width, width);
+#ifdef ASTER_PORTABLE
+        // All lanes visit slots in sequence. The last arrival acquires the
+        // other rows and is the sole writer to the ordered overlap history.
+        if (x.projected.fetch_add(1, std::memory_order_acq_rel) != 2)
+            return false;
+#endif
+        if (x.reset >= 0)
+            std::fill(overlap.begin(), overlap.end(), 0);
         for (int t = 0; t < B; t++) {
             auto dst = overlap.data() + 2 * (t + c.off);
             for (int j = 0; j < width; j++)
-                dst[j] += radiate32[t * width + j];
+                dst[j] += rows[t * width + j];
         }
 #endif
         std::copy_n(overlap.data(), 2 * B, x.pickup);
         std::memmove(overlap.data(), overlap.data() + 2 * B, 2 * (c.off + c.len) * sizeof(double));
         std::fill_n(overlap.data() + 2 * (c.off + c.len), 2 * B, 0.);
+        return true;
     }
     // Stage 0 (strike and wire forces) feeds stage 2 (drive forces).
     // Stage 3 (mechanics) waits for stages 1 (loss control) and 2.
-    // Stage 4 convolves in parallel with 3, then waits for 3 and computes
-    // pickup (timing column 5). Publishing ready releases the entire slot.
-    void loop(int stage) {
+    // Stage 4 can convolve while stage 5 processes a different block.
+    // Share a worker between loss updates and pickup. Each stream has its
+    // own monotonically increasing sequence, even across a MIDI panic.
+    // work[1] counts both kinds of job. The counters publish the slot
+    // contents even if the worker handles the jobs in a different order.
+    std::atomic<int64_t> submitted{0}, advanced{0};
+    void loop(int worker) {
 #if defined(__APPLE__) && !defined(ASTER_PORTABLE)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
@@ -527,15 +602,26 @@ struct Pipeline {
         AudioPolicy prio(live);
 #endif
 #ifdef _WIN32
-        if (live && stage == 3)
+        if (live && worker == 3)
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #endif
-        for (int64_t i = 0;; i++) {
-            work[stage].wait();
-            if (stage == 3)
+        int64_t next = 0, pickupIndex = 0;
+        for (;;) {
+            work[worker].wait();
+            if (worker == 3)
                 lossReady.wait();
             if (stop)
                 return;
+            int stage = std::min(worker, 5);
+            if (worker == 1) {
+                // Both producers wake this worker. Keep controls ahead of
+                // mechanics but don't starve the oldest playable output.
+                const bool canPlay = pickupIndex < advanced.load(std::memory_order_acquire);
+                const auto available = submitted.load(std::memory_order_acquire);
+                if (canPlay && (next >= pickupIndex + 3 || next == available))
+                    stage = 5;
+            }
+            const auto i = stage == 5 ? pickupIndex++ : next++;
             auto &x = at(i);
 #ifdef ASTER_MAC_PERIODIC_WORKERS
             // Queued blocks retain the scheduling policy of their submission.
@@ -572,6 +658,16 @@ struct Pipeline {
                     convert(x.clock, x);
                     break;
                 case 3:
+#ifdef ASTER_PORTABLE
+                    if (x.splitDrive) {
+                        projectDense(x, B - tailRows, tailRows, tail32.data());
+                        // Consume stage 2's completion signal before using
+                        // the first 80 frames or publishing stage timings.
+                        work[3].wait();
+                        if (stop)
+                            return;
+                    }
+#endif
                     if (x.reset >= 0) {
                         std::fill(mech.q.begin(), mech.q.end(), 0);
                         std::fill(mech.v.begin(), mech.v.end(), 0);
@@ -581,25 +677,18 @@ struct Pipeline {
                     advance(i, x);
                     break;
                 case 4:
-                    if (x.reset >= 0) {
-#ifndef _WIN32
-                        std::fill(overlap.begin(), overlap.end(), 0);
-#endif
+                    if (x.reset >= 0)
                         filter.clear();
-                    }
                     filter.step(i, x.force.data(), x.nonzero.data(), x.corr
 #ifdef _WIN32
                                 , correctionWorker
 #endif
                     );
                     break;
-#ifdef _WIN32
                 case 5:
-                    if (x.reset >= 0)
-                        std::fill(overlap.begin(), overlap.end(), 0);
-                    radiate(x);
+                    if (!radiate(x, worker))
+                        continue;
                     break;
-#endif
                 }
             } catch (...) {
                 stop = -1;
@@ -618,25 +707,19 @@ struct Pipeline {
                 work[3].post();
                 break;
             case 3:
+#ifdef ASTER_PORTABLE
                 work[5].post();
+                work[6].post();
+#endif
+                advanced.store(i + 1, std::memory_order_release);
+                work[1].post();
                 break;
-#ifdef _WIN32
             // Both output stages are independent. The last worker
             // publishes the slot after observing the other's writes.
             case 5:
             case 4: {
                 if (x.finishedOutputs.fetch_add(1) == 0)
                     break;
-#else
-            case 4: {
-                work[5].wait();
-                if (stop)
-                    return;
-                auto a = Clock::now();
-                radiate(x);
-                x.finished[5] = Clock::now();
-                x.cost[5] = ms(a, x.finished[5]);
-#endif
                 x.ready.store(true, std::memory_order_release);
 #if defined(_WIN32) || defined(ASTER_VST)
                 x.done.release();
@@ -673,9 +756,12 @@ struct Pipeline {
         if (nextIn - nextOut == int64_t(slots.size()))
             return 0;
         auto &x = at(nextIn++);
-#ifdef _WIN32
+#ifdef ASTER_PORTABLE
+        x.splitDrive = false;
+        x.projected.store(0, std::memory_order_relaxed);
+#endif
         x.finishedOutputs.store(0);
-#elif defined(ASTER_MAC_PERIODIC_WORKERS)
+#ifdef ASTER_MAC_PERIODIC_WORKERS
         x.ordinaryWorkers = ordinaryWorkers;
 #endif
         x.clock = clock < 0 ? nextIn - 1 : clock;
@@ -693,6 +779,7 @@ struct Pipeline {
         if (reset >= 0)
             x.cmds[0].frame = 0;
         x.start = Clock::now();
+        submitted.store(nextIn, std::memory_order_release);
         work[0].post();
         work[1].post();
         return 1;
