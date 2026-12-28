@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 project(GrandAster VERSION 0.1.0 LANGUAGES C CXX)
-option(ASTER_LOW_LATENCY "Use the shorter live performance queue" OFF)
+option(ASTER_LOW_LATENCY "Use the shorter live performance queue" ON)
 option(ASTER_PORTABLE "Use the portable renderer for local checks on macOS" OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(ASTER_PORTABLE ON)
@@ -90,7 +90,7 @@ elseif(APPLE)
     set_target_properties(GrandAster PROPERTIES
         MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.avrutskiy.GrandAster.vst3"
         MACOSX_BUNDLE_BUNDLE_NAME "Grand Aster"
-        MACOSX_BUNDLE_BUNDLE_VERSION "261"
+        MACOSX_BUNDLE_BUNDLE_VERSION "262"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0")
 endif()
 get_target_property(bundle GrandAster SMTG_PLUGIN_PACKAGE_PATH)
@@ -137,7 +137,6 @@ if(WIN32)
     target_link_libraries(aster-check PRIVATE winmm)
 endif()
 
-if(ASTER_LOW_LATENCY)
-    target_compile_definitions(GrandAster PRIVATE ASTER_LOW_LATENCY=1)
-    target_compile_definitions(aster-check PRIVATE ASTER_LOW_LATENCY=1)
-endif()
+foreach(target GrandAster aster-check)
+    target_compile_definitions(${target} PRIVATE ASTER_LOW_LATENCY=$<BOOL:${ASTER_LOW_LATENCY}>)
+endforeach()

@@ -42,12 +42,13 @@ jobs:
           cmp build/parallel.forces build/serial.forces
           cargo test --release -j8 --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast -- modal::tests par::tests --test-threads=1
       - name: Compare both latency modes after removing the scheduling lead
+        shell: bash
         run: |
           vst="$PWD/build/vst/VST3/Release/GrandAster.vst3"
-          build/vst/aster-check "$vst" --dense build/standard.f32
-          ASTER_LOW_LATENCY=1 ./vst3/build.sh
-          build/vst/aster-check "$vst" --dense build/live.f32
-          cmp build/standard.f32 build/live.f32
+          build/vst/aster-check "$vst" --dense build/default.f32 | grep ', latency 416 samples$'
+          ASTER_LOW_LATENCY=0 ./vst3/build.sh
+          build/vst/aster-check "$vst" --dense build/standard.f32 | grep ', latency 544 samples$'
+          cmp build/default.f32 build/standard.f32
           ./tests/run.sh
           ./tests/run.sh --sleep
   windows:
@@ -60,12 +61,22 @@ jobs:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.ps1
-      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/standard.f32
-      - run: ./vst3/build.ps1 -LowLatency
-      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/live.f32
+      - name: Check default latency
+        run: |
+          $report = ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/default.f32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          if (-not ($report -match ', latency 544 samples$')) { throw 'Expected 544 samples' }
+      - run: ./vst3/build.ps1 -StandardLatency
+      - name: Check standard latency
+        run: |
+          $report = ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/standard.f32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          if (-not ($report -match ', latency 1056 samples$')) { throw 'Expected 1056 samples' }
       - name: Check identical stereo after latency alignment
         run: |
-          if ((Get-FileHash build/standard.f32).Hash -ne (Get-FileHash build/live.f32).Hash) {
+          if ((Get-FileHash build/default.f32).Hash -ne (Get-FileHash build/standard.f32).Hash) {
             throw "Audio changed with the shorter queue"
           }
   linux:
@@ -82,27 +93,32 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev libssl-dev
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.sh --package
-      - run: build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense build/standard.f32
+      - name: Check default latency
+        shell: bash
+        run: build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense build/default.f32 | grep ', latency 544 samples$'
       - name: Compare AVX2 and generic wire output across buffer splits
         if: matrix.runner == 'ubuntu-22.04'
         run: cargo test --release --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast modal::tests::wire_tiles_match_generic_at_split_points
       - name: Check portable x86 renderer in the same VST3
         if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
         run: |
           python3 tests/linux_dispatch.py build/vst-linux/aster-check build/vst-linux/VST3/Release/GrandAster.vst3
-          ASTER_FORCE_PORTABLE=1 build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense
+          ASTER_FORCE_PORTABLE=1 build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense | grep ', latency 544 samples$'
       - name: Compare both latency modes on native Linux
         if: github.event_name != 'release'
+        shell: bash
         run: |
-          ASTER_LOW_LATENCY=1 ./vst3/build.sh
+          ASTER_LOW_LATENCY=0 ./vst3/build.sh
           vst="$PWD/build/vst-linux/VST3/Release/GrandAster.vst3"
-          build/vst-linux/aster-check "$vst" --dense build/live.f32
-          cmp build/standard.f32 build/live.f32
+          build/vst-linux/aster-check "$vst" --dense build/standard.f32 | grep ', latency 1056 samples$'
+          cmp build/default.f32 build/standard.f32
           if [ "$(uname -m)" = x86_64 ]; then
             python3 tests/linux_dispatch.py build/vst-linux/aster-check "$vst"
           fi
       - name: Verify the published Linux preview on its target architecture
         if: github.event_name == 'release'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
@@ -114,5 +130,5 @@ jobs:
           tar -xzf "build/published/$archive" -C build/published
           bundle="$PWD/build/published/GrandAster.vst3"
           python3 tests/verify_release.py "linux-$arch" "$bundle"
-          build/vst-linux/aster-check "$bundle" --dense
+          build/vst-linux/aster-check "$bundle" --dense | grep ', latency 544 samples$'
           build/vst-linux/bin/Release/validator "$bundle"

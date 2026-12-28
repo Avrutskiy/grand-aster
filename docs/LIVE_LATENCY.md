@@ -1,10 +1,10 @@
 # Shorter queue for live playing
 
-The [optional build](../README.md#lower-latency-for-live-playing) reports a fixed, shorter delay. Use it to try playing through a MIDI keyboard. The default build retains RC7's queue depth. Both use the same plug-in IDs and model. Keep the two versions in separate folders and let the host scan only one at a time.
+[RC8](RELEASE_RC8.md) uses the shorter queue by default. You can [restore the RC7 delay](../README.md#restoring-rc7-latency). Both versions use the same plug-in IDs and model. Keep only one version of each format in the host’s scan path.
 
 ## Delay budget
 
-| 48 kHz | RC7 | Preview | Reduction |
+| 48 kHz | RC7 | RC8 | Reduction |
 | --- | ---: | ---: | ---: |
 | Mac AU and VST3 | 544 frames, 11.33 ms | 416 frames, 8.67 ms | 128 frames, 2.67 ms |
 | Windows VST3 | 1,056 frames, 22 ms | 544 frames, 11.33 ms | 512 frames, 10.67 ms |
@@ -14,11 +14,11 @@ The [adapter](../plugin/adapter.hpp) works in blocks of 128 frames at 48 kHz. A 
 
 The adapter can submit complete input blocks from the current host callback before waiting for their predecessors. It can only use events the host has already provided. The render loop still applies gain, panic, reset and the decision to sleep at the original host times. Near sleep, the adapter reverts to submitting one block at a time. If a render fails after early submission, the next call discards outstanding results before restarting with a reset. Normal transport resets retain their existing behavior.
 
-The preview uses three queued blocks on Mac and four on Windows and Linux. A two-block Mac trial missed 160 of 7,500 scheduled deadlines at 128 frames in a short test. On Windows, reducing the queue from four to three blocks made the 99.9th percentile callback take 5.42 ms instead of 0.17 ms in a 30-second test at 512 frames. With three queued blocks, part of a 512-frame buffer depends on work submitted in that same callback.
+RC8 uses three queued blocks on Mac and four on Windows and Linux. A two-block Mac trial missed 160 of 7,500 scheduled deadlines at 128 frames in a short test. On Windows, reducing the queue from four to three blocks made the 99.9th percentile callback take 5.42 ms instead of 0.17 ms in a 30-second test at 512 frames. With three queued blocks, part of a 512-frame buffer depends on work submitted in that same callback.
 
-## Measured performance
+## Measurements before RC8
 
-These software-host tests compare the local preview with [RC7](RELEASE_RC7.md) on the same hardware. The 142-second fixture has 2,124 strikes. The 30-second and 20-second excerpts have 489 and 330 strikes respectively. Average cores are process CPU seconds per second of rendered audio. A miss includes any callback that finishes late, including late host wakeups. An overrun is a processing call longer than the buffer period.
+These software-host tests compare the development preview with [RC7](RELEASE_RC7.md) on the same hardware. The 142-second fixture has 2,124 strikes. The 30-second and 20-second excerpts have 489 and 330 strikes respectively. Average cores are process CPU seconds per second of rendered audio. A miss includes any callback that finishes late, including late host wakeups. An overrun is a processing call longer than the buffer period.
 
 | 48 kHz paced playback | RC7 cores | Preview cores | RC7 misses | Preview misses | Callbacks per run |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -38,7 +38,7 @@ On Windows the final preview took 2.063 seconds for the four-second, 64-key chor
 
 Full-score stereo output at 48 kHz matched the corresponding RC7 samples byte for byte after accounting for the changed delay. The comparison covers the overlapping frames only. The Mac, Windows and Linux x86-64 previews passed all 47 Steinberg validator tests. Mac AU variable-buffer, live/offline transition, sleep, sustain and wake tests passed. These checks do not measure key-to-speaker latency or device underruns in a DAW.
 
-The Linux builds were cross-compiled. On the dual Xeon E5-2690 v4, the x86-64 AVX2 preview's longest callback at 512 frames was 3.113 ms compared with RC7's 0.103 ms. The shorter queue leaves less room for load spikes. At 256 frames the maxima were 0.070 and 0.075 ms, respectively. Both renderers matched their own RC7 dense chord after alignment. In a single run the portable renderer took 8.36 seconds to render four seconds of audio, versus 8.45 seconds for RC7. It remains too slow for real-time playback on this test. ARM64 latency is calculated from the queue settings. The ARM64 preview has no native test result.
+The Linux builds were cross-compiled. On the dual Xeon E5-2690 v4, the x86-64 AVX2 preview's longest callback at 512 frames was 3.113 ms compared with RC7's 0.103 ms. The shorter queue leaves less room for load spikes. At 256 frames the maxima were 0.070 and 0.075 ms, respectively. Both renderers matched their own RC7 dense chord after alignment. In a single run the portable renderer took 8.36 seconds to render four seconds of audio, versus 8.45 seconds for RC7. It remains too slow for real-time playback on this test. ARM64 latency is calculated from the queue settings. The development preview had no native ARM64 test result. See the [release checks](RELEASE_RC8.md) for the published builds.
 
 ## Regression tests
 

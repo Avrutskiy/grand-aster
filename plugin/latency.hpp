@@ -1,10 +1,10 @@
 #pragma once
 #ifndef ASTER_LOW_LATENCY
-#define ASTER_LOW_LATENCY 0
+#define ASTER_LOW_LATENCY 1
 #endif
 
-// Keep the host delay fixed for the lifetime of a plug-in. The low-latency
-// build shortens the output queue without changing the engine or filters.
+// Keep the host delay fixed for the lifetime of a plug-in. The default
+// queue is shorter than RC7. The engine and filters stay the same.
 namespace aster {
 #if defined(_WIN32) || defined(ASTER_PORTABLE)
 constexpr int leadBlocks = ASTER_LOW_LATENCY ? 4 : 8;

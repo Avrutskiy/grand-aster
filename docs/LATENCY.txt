@@ -1,0 +1,20 @@
+Grand Aster RC8  |  Latency notice
+
+RC8 uses a shorter audio queue by default. At 48 kHz, the plug-in
+reports the following delay to your host.
+
+                                 RC7                    RC8
+Apple Silicon AU and VST3    544 frames (11.33 ms)    416 frames (8.67 ms)
+Windows and Linux VST3     1,056 frames (22.00 ms)    544 frames (11.33 ms)
+
+At 44.1 or 96 kHz, allow about 0.67 ms more for output filtering.
+Your MIDI setup, host buffers and audio interface add their own delay.
+
+Quit your host before replacing the plug-in. RC7 and RC8 use the same
+plug-in IDs. Keep only one version of each format in the scan path.
+Reopen the host, rescan and check any manual track offsets in old projects.
+
+The shorter queue gives the renderer less time to catch up under load.
+If you hear clicks or dropouts, try a larger audio buffer. For the
+previous delay, replace RC8 with the matching RC7 download from
+https://github.com/Avrutskiy/grand-aster/releases/tag/v0.1.0-rc.7

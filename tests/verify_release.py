@@ -14,14 +14,22 @@ RC6_CODE = {
 }
 
 
-# RC7 checks the text section on Mac and Windows, and the complete stripped ELF
+# RC7 and RC8 check the text section on Mac and Windows, and the complete stripped ELF
 # on Linux. Independent local builds may differ with compiler and SDK versions.
-CODE = {
+RC7_CODE = {
     "windows-vst": "ae549af02831aeeb536ecb78d4e8fe028ae8f8bacff1a501d42507ee3d6846ad",
     "mac-au": "09d0e4b65e873ad9b45dc43a066d27fd5399e06858ce0929a5be05f74ea051a5",
     "mac-vst": "19a43c4eb17ac6589689af7e17570dce1fb8cc7fa7d0bc73805b68bf62d36d21",
     "linux-x86_64": "d64667b07d7ddb36d1d4d41f6e4dcacaf3d8afb4046147e8f84022aa506b6181",
     "linux-aarch64": "a5121baa272863f40fbfac04b1d28369a97a96ad0d59184a0d8589fe9e81d0c4",
+}
+
+CODE = {
+    "windows-vst": "20f0d8d2b8ae6f501fc485351b7623722acd1d6002bb280bdf8fd2cf5636d278",
+    "mac-au": "d88b6f48fba6c290e0563faab0f8d812660308c9d4464f163f547c7014f22cc7",
+    "mac-vst": "c9979cd532ddc0c58a75c6f737f4305a0b059d8adb07df85935d42e002af9792",
+    "linux-x86_64": "73c9004dfe5e9ca10572276513124db28d3deb297f99481c6548a72533646aeb",
+    "linux-aarch64": "b127b2c776a446343dd72cfe6999a246b4b854ab412f9d2a0449af9f12fd7df6",
 }
 
 
@@ -55,11 +63,11 @@ def instructions(data, windows):
     raise ValueError("Missing executable instruction section")
 
 
-def verify(platform, bundle, rc6=False):
+def verify(platform, bundle, rc=8):
     contents = bundle / "Contents"
-    expected_code = RC6_CODE if rc6 else CODE
+    expected_code = {6: RC6_CODE, 7: RC7_CODE, 8: CODE}[rc]
     if platform not in expected_code:
-        raise ValueError(f"No RC6 reference for {platform}")
+        raise ValueError(f"No RC{rc} reference for {platform}")
     if platform.startswith("linux-"):
         arch = platform.split("-", 1)[1]
         data = (contents / f"{arch}-linux/GrandAster.so").read_bytes()
@@ -71,17 +79,17 @@ def verify(platform, bundle, rc6=False):
         code = instructions(data, windows)
     if hashlib.sha256(code).hexdigest() != expected_code[platform]:
         raise ValueError(f"{platform} differs from its release machine code")
+    build = {6: 260, 7: 261, 8: 262}[rc]
     if platform == "mac-au":
         info = plistlib.loads((contents / "Info.plist").read_bytes())
-        build = 260 if rc6 else 261
         if (info["CFBundleVersion"], info["AudioComponents"][0]["version"]) != (str(build), build):
             raise ValueError("Wrong Audio Unit build")
-    elif (b"0.1.0-rc.6\0" if rc6 else b"0.1.0-rc.7\0") not in data:
+    elif f"0.1.0-rc.{rc}\0".encode() not in data:
         raise ValueError("Wrong VST3 version")
-    if platform == "mac-vst" and not rc6:
+    if platform == "mac-vst" and rc >= 7:
         info = plistlib.loads((contents / "Info.plist").read_bytes())
         if (info["CFBundleVersion"], info["CFBundleIdentifier"]) != (
-                "261", "io.github.avrutskiy.GrandAster.vst3"):
+                str(build), "io.github.avrutskiy.GrandAster.vst3"):
             raise ValueError("Wrong Mac VST3 build")
 
     manifest = Path(__file__).resolve().parents[1] / "model.sha256"
@@ -104,6 +112,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=CODE)
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--rc6", action="store_true", help="use the archived Mac or Windows RC6 reference")
+    versions = parser.add_mutually_exclusive_group()
+    for rc in (6, 7):
+        versions.add_argument(f"--rc{rc}", dest="rc", action="store_const", const=rc,
+                              help=f"use the archived RC{rc} reference")
+    parser.set_defaults(rc=8)
     args = parser.parse_args()
-    verify(args.platform, args.bundle, args.rc6)
+    verify(args.platform, args.bundle, args.rc)

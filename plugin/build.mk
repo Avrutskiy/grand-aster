@@ -7,7 +7,7 @@ FRAMEWORKS = -framework AudioToolbox -framework CoreFoundation -framework CoreMI
 all: build/GrandAster build/check
 
 # A mode switch must rebuild the adapter and the test host together.
-ASTER_LOW_LATENCY ?= 0
+ASTER_LOW_LATENCY ?= 1
 build/au.o build/check: FLAGS += -DASTER_LOW_LATENCY=$(ASTER_LOW_LATENCY)
 .PHONY: FORCE
 build/latency-mode: FORCE
