@@ -6,11 +6,8 @@
 #include <windows.h>
 #include <mmsystem.h>
 #endif
-#if defined(_WIN32) || defined(ASTER_PORTABLE)
-constexpr int leadBlocks = 2;
-#else
-constexpr int leadBlocks = 1;
-#endif
+#include "../plugin/latency.hpp"
+constexpr int leadCallbacks = (aster::lead + 511) / 512;
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -60,7 +57,7 @@ int main(int argc, char **argv) {
     ProcessSetup setup{mode, kSample32, 512, 48000};
     const auto loading = Clock::now();
     if (p->setupProcessing(setup) != kResultOk || plugin->setActive(true) != kResultOk ||
-        p->getLatencySamples() != leadBlocks * 512 + 32)
+        p->getLatencySamples() != aster::lead + aster::forceDelay)
         return 4;
     p->setProcessing(true);
     const auto activation = std::chrono::duration<double>(Clock::now() - loading).count();
@@ -77,7 +74,7 @@ int main(int argc, char **argv) {
     d.inputEvents = &events;
     d.inputParameterChanges = &params;
     d.numSamples = 512;
-    const int blocks = paced ? 750 : (dense ? 375 : 100) + leadBlocks;
+    const int blocks = paced ? 750 : (dense ? 375 : 100) + leadCallbacks;
     std::vector<float> capture(blocks * 1024);
     int over = 0, late = 0;
     double peak = 0;
@@ -152,7 +149,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 512; i++)
             for (int c = 0; c < 2; c++) {
                 float x = channels[c][i];
-                if (!std::isfinite(x) || (!paced && j < (dense ? 0 : 25) + leadBlocks && x != 0))
+                if (!std::isfinite(x) || (!paced && j * 512 + i < (dense ? 0 : 25 * 512) + aster::lead && x != 0))
                     return 6;
                 peak = std::max(peak, std::abs(double(x)));
                 capture[j * 1024 + i * 2 + c] = x;
@@ -171,8 +168,8 @@ int main(int argc, char **argv) {
         auto f = fopen(argv[path], "wbx");
         if (!f)
             return 7;
-        const auto count = capture.size() - leadBlocks * 1024;
-        if (fwrite(capture.data() + leadBlocks * 1024, 4, count, f) != count)
+        const auto count = capture.size() - leadCallbacks * 1024;
+        if (fwrite(capture.data() + aster::lead * 2, 4, count, f) != count)
             return 8;
         fclose(f);
     }

@@ -178,7 +178,7 @@ class Piano final : public AudioEffect {
     }
     uint32 PLUGIN_API getLatencySamples() override {
         auto hz = processSetup.sampleRate;
-        return hz > 0 ? uint32(std::lround(aster::latency(hz) * hz)) : 544;
+        return hz > 0 ? uint32(std::lround(aster::latency(hz) * hz)) : aster::lead + aster::forceDelay;
     }
     uint32 PLUGIN_API getTailSamples() override { return uint32(std::ceil(20 * rate)); }
     tresult PLUGIN_API setState(IBStream *s) override {

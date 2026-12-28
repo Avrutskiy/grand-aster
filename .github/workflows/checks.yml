@@ -17,7 +17,16 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
-      - run: shasum -a 256 -c tests/mac-rc7-source.sha256
+      - run: shasum -a 256 -c tests/mac-source.sha256
+      - name: Check both adapter queues and irregular callback sizes
+        run: |
+          for low in 0 1; do
+            for backend in "" -DASTER_PORTABLE; do
+              clang++ -O2 -Wall -Wextra -Werror -std=c++20 -Iplugin -Inative \
+                -DASTER_LOW_LATENCY=$low $backend tests/adapter_timing.cpp -o "$RUNNER_TEMP/adapter"
+              "$RUNNER_TEMP/adapter"
+            done
+          done
       - run: ./vst3/build.sh
       - run: ./tests/run.sh
       - run: ./tests/run.sh --sleep
@@ -32,7 +41,15 @@ jobs:
           build/forces 1 build/serial.forces
           cmp build/parallel.forces build/serial.forces
           cargo test --release -j8 --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast -- modal::tests par::tests --test-threads=1
-      - run: build/vst/aster-check "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense
+      - name: Compare both latency modes after removing the scheduling lead
+        run: |
+          vst="$PWD/build/vst/VST3/Release/GrandAster.vst3"
+          build/vst/aster-check "$vst" --dense build/standard.f32
+          ASTER_LOW_LATENCY=1 ./vst3/build.sh
+          build/vst/aster-check "$vst" --dense build/live.f32
+          cmp build/standard.f32 build/live.f32
+          ./tests/run.sh
+          ./tests/run.sh --sleep
   windows:
     if: github.event_name != 'release'
     runs-on: windows-2022
@@ -43,7 +60,14 @@ jobs:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.ps1
-      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense
+      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/standard.f32
+      - run: ./vst3/build.ps1 -LowLatency
+      - run: ./build/vst/Release/aster-check.exe "$PWD/build/vst/VST3/Release/GrandAster.vst3" --dense build/live.f32
+      - name: Check identical stereo after latency alignment
+        run: |
+          if ((Get-FileHash build/standard.f32).Hash -ne (Get-FileHash build/live.f32).Hash) {
+            throw "Audio changed with the shorter queue"
+          }
   linux:
     strategy:
       fail-fast: false
@@ -58,7 +82,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev libssl-dev
       - run: rustup update stable && rustup default stable
       - run: ./vst3/build.sh --package
-      - run: build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense
+      - run: build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense build/standard.f32
       - name: Compare AVX2 and generic wire output across buffer splits
         if: matrix.runner == 'ubuntu-22.04'
         run: cargo test --release --manifest-path source/engine/Cargo.toml --lib --features serde,refined-cast modal::tests::wire_tiles_match_generic_at_split_points
@@ -67,6 +91,16 @@ jobs:
         run: |
           python3 tests/linux_dispatch.py build/vst-linux/aster-check build/vst-linux/VST3/Release/GrandAster.vst3
           ASTER_FORCE_PORTABLE=1 build/vst-linux/aster-check "$PWD/build/vst-linux/VST3/Release/GrandAster.vst3" --dense
+      - name: Compare both latency modes on native Linux
+        if: github.event_name != 'release'
+        run: |
+          ASTER_LOW_LATENCY=1 ./vst3/build.sh
+          vst="$PWD/build/vst-linux/VST3/Release/GrandAster.vst3"
+          build/vst-linux/aster-check "$vst" --dense build/live.f32
+          cmp build/standard.f32 build/live.f32
+          if [ "$(uname -m)" = x86_64 ]; then
+            python3 tests/linux_dispatch.py build/vst-linux/aster-check "$vst"
+          fi
       - name: Verify the published Linux preview on its target architecture
         if: github.event_name == 'release'
         env:

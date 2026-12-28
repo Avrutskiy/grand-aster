@@ -32,7 +32,7 @@ The Mac plug-ins are ad hoc signed and have not been notarized. Windows is unsig
 
 ## Check an extracted bundle
 
-Use the [build instructions](../README.md#build-vst3-from-source) for local builds. The [Mac source manifest](../tests/mac-rc7-source.sha256) covers 63 inputs. Windows prepares and checks [73 inputs](../vst3/windows/source.sha256) before it compiles. The Windows preview was built with MSVC and the RC7 Rust library, using the existing SDK libraries. Linux previews use GNU/Linux sysroots with glibc 2.35.
+Use the [build instructions](../README.md#build-vst3-from-source) for local builds. The [Mac source manifest](https://github.com/Avrutskiy/grand-aster/blob/v0.1.0-rc.7/tests/mac-rc7-source.sha256) covers 63 inputs. Windows prepares and checks [73 inputs](https://github.com/Avrutskiy/grand-aster/blob/v0.1.0-rc.7/vst3/windows/source.sha256) before it compiles. The Windows preview was built with MSVC and the RC7 Rust library, using the existing SDK libraries. Linux previews use GNU/Linux sysroots with glibc 2.35.
 
 From the tagged source tree, run one of these commands with the path to the appropriate extracted bundle.
 

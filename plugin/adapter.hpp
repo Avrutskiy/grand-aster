@@ -1,5 +1,6 @@
 #pragma once
 #include "instrument.hpp"
+#include "latency.hpp"
 #ifdef ASTER_LINUX_DISPATCH
 #include "dispatch.hpp"
 #endif
@@ -16,14 +17,6 @@
 
 namespace aster {
 using poly::Cmd;
-#if defined(_WIN32) || defined(ASTER_PORTABLE)
-constexpr int lead = 8 * 128; // Keep eight blocks in flight for the preview backends.
-#else
-constexpr int lead = 4 * 128; // One assembled input block and three scheduled blocks.
-#endif
-constexpr int radius = 32;
-inline double latency(double rate) { return (lead + 32 + (rate == 48000 ? 0 : radius)) / 48000.; }
-
 // MIDI offsets are relative to the next render. Sort by offset, then arrival.
 struct Event {
     uint64_t time, serial;
@@ -33,7 +26,10 @@ struct Event {
     }
 };
 class Inbox {
+  public:
     static constexpr size_t cap = 2048;
+
+  private:
     std::array<Event, cap> fifo{}, heap{};
     std::atomic<uint64_t> write{0}, read{0};
     std::atomic_flag producer = ATOMIC_FLAG_INIT;
@@ -102,6 +98,8 @@ class Adapter {
     Cmd batch[256]{};
     int count = 0;
     bool resetPending = false;
+    unsigned queued = 0;
+    bool recovering = false;
 #if !defined(_WIN32) && !defined(ASTER_PORTABLE)
     uint64_t poll, timeout;
 #endif
@@ -139,6 +137,74 @@ class Adapter {
         e.frame = native % 128;
         batch[count++] = e;
     }
+
+    bool submit(const Cmd *events, int n, int64_t index, [[maybe_unused]] bool ordinary) {
+#ifdef __APPLE__
+        int rc = piano.submitAt(events, n, index, ordinary);
+#else
+        int rc = piano.submitAt(events, n, index);
+#endif
+        if (rc != 1)
+            return false;
+        ++queued;
+        return true;
+    }
+
+    // The Windows engine has 16 slots. Mac and portable engines have eight.
+    // Leave space for every previously submitted block awaiting output.
+#ifdef _WIN32
+    static constexpr unsigned lookaheadBlocks = 8;
+#else
+    static constexpr unsigned lookaheadBlocks = ASTER_LOW_LATENCY ? 8 - leadBlocks : 0;
+#endif
+    struct PendingEvent {
+        uint64_t time;
+        Cmd command;
+    };
+    std::array<PendingEvent, lookaheadBlocks ? Inbox::cap : 0> pendingEvents{};
+    unsigned pendingUsed = 0;
+
+    // Replay the input clock on a copy of the pending block. The ordinary
+    // render still applies mute, reset and idle accounting at their exact
+    // output times. Only complete blocks from this host buffer may run early.
+    bool submitAhead(Inbox &input, unsigned frames, bool ordinary) {
+        Cmd pending[256];
+        std::copy_n(batch, count, pending);
+        int used = count;
+        auto at = native, p = phase;
+        pendingUsed = 0;
+        auto append = [&](Cmd event) {
+            const auto frame = uint32_t(at % 128);
+            if (used == 256) {
+                used = 0;
+                pending[used++] = {frame, 120, 0};
+            }
+            if (event.key == 120)
+                used = 0;
+            event.frame = frame;
+            pending[used++] = event;
+        };
+        if (resetPending)
+            append({0, 120, 0});
+        for (auto time = host; time < host + frames; ++time) {
+            Cmd event;
+            while (input.pop(time, event)) {
+                pendingEvents[pendingUsed++] = {time, event};
+                append(event);
+            }
+            const auto advanced = p + 48000 * scale;
+            const auto nextAt = at + advanced / ticks;
+            if (nextAt / 128 != at / 128) {
+                if (!submit(pending, used, at / 128, ordinary))
+                    return false;
+                used = 0;
+            }
+            at = nextAt;
+            p = advanced % ticks;
+        }
+        return true;
+    }
+
     // Consume each output exactly once. Hosts can pull several blocks per
     // callback and can render faster than real time on export.
     bool readOutput(bool offline) {
@@ -198,8 +264,65 @@ class Adapter {
         level = -1;
     }
     bool render(Inbox &input, float *left, float *right, unsigned frames, double gain,
-                bool offline = false, [[maybe_unused]] bool paced = true) {
+                bool offline = false, bool paced = true) {
+        if (recovering) {
+            // An earlier callback can fail with work already in flight.
+            // Reclaim its slots before accepting more work, without a new
+            // wait loop on the audio thread. Ordinary resets never drain.
+            while (queued) {
+                if (piano.readRaw(block) != 1) {
+                    input.clear();
+                    return false;
+                }
+                --queued;
+            }
+            recovering = false;
+        }
         input.collect(host);
+        if (process(input, left, right, frames, gain, offline, offline || !paced))
+            return true;
+
+        // The host discards this callback. Start the next one past every
+        // possibly submitted block, with an empty schedule and a panic.
+        recovering = true;
+        input.clear();
+        native = next = (native / 128 + lookaheadBlocks + 1) * 128;
+        phase = 0;
+        count = 0;
+        audible = UINT64_MAX;
+        std::fill_n(scheduled, leadBlocks, false);
+        reset();
+        return false;
+    }
+
+  private:
+    bool process(Inbox &input, float *left, float *right, unsigned frames, double gain,
+                 bool offline, bool ordinary) {
+        if constexpr (!lookaheadBlocks)
+            return renderSlice(input, left, right, frames, gain, offline, ordinary, false);
+        // Even with nonzero phase, this slice crosses at most lookaheadBlocks
+        // native boundaries. At 48 kHz four slots fit one 512-frame callback.
+        const auto limit = unsigned(lookaheadBlocks * 128 * ticks / (48000 * scale));
+        while (frames) {
+            const unsigned take = std::min(frames, limit);
+            // Quiet can advance at most once per crossed output block.
+            // Near suspension, let the original loop decide which to run.
+            const auto end = native + (phase + uint64_t(take) * 48000 * scale) / ticks;
+            const auto blocks = end / 128 - native / 128;
+            const bool ahead = blocks && quiet + blocks + 1 < quietLimit;
+            if ((ahead && !submitAhead(input, take, ordinary)) ||
+                !renderSlice(input, left, right, take, gain, offline, ordinary, ahead))
+                return false;
+            left += take;
+            right += take;
+            frames -= take;
+        }
+        return true;
+    }
+
+    bool renderSlice(Inbox &input, float *left, float *right, unsigned frames, double gain,
+                     bool offline, bool ordinary, bool ahead) {
+        unsigned eventIndex = 0;
         if (level < 0)
             level = gain;
         const double smoothing = 1 - std::exp(-1. / (.005 * rate));
@@ -209,6 +332,7 @@ class Adapter {
                     if (scheduled[(next % lead) / 128]) {
                         if (!readOutput(offline))
                             return false;
+                        --queued;
                         // Measure both channels before host gain and mute.
                         // Hidden initial damper motion must settle too.
                         bool still = !pedal && held.none();
@@ -227,9 +351,14 @@ class Adapter {
                 command({0, 120, 0});
                 resetPending = false;
             }
-            Cmd e;
-            while (input.pop(host, e))
-                command(e);
+            if (ahead) {
+                while (eventIndex < pendingUsed && pendingEvents[eventIndex].time == host)
+                    command(pendingEvents[eventIndex++].command);
+            } else {
+                Cmd e;
+                while (input.pop(host, e))
+                    command(e);
+            }
             double l = 0, r = 0;
             if (rate == 48000) {
                 l = history[native % 128][0];
@@ -254,11 +383,7 @@ class Adapter {
             // the time between callbacks without increasing output delay.
             if (nextNative / 128 != native / 128) {
                 bool run = count || quiet < quietLimit;
-#if defined(__APPLE__)
-                if (run && piano.submitAt(batch, count, native / 128, offline || !paced) != 1)
-#else
-                if (run && piano.submitAt(batch, count, native / 128) != 1)
-#endif
+                if (run && !ahead && !submit(batch, count, native / 128, ordinary))
                     return false;
                 scheduled[(native % lead) / 128] = run;
                 count = 0;

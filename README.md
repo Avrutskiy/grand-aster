@@ -42,7 +42,31 @@ In GarageBand, create a software instrument track. Open Smart Controls, expand P
 | All Sound Off (CC120) | Silences the piano and clears sustain. |
 | Output gain | Adjusts both channels from −60 to +12 dB. The default is −8 dB. The host saves this setting with the project. |
 
-The plugin uses the host’s parameter view, MIDI input and audio device. On Mac it reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. Windows and Linux report 22 ms at 48 kHz and about 22.7 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
+The plugin uses the host’s parameter view, MIDI input and audio device. The standard Mac build reports 11.33 ms of processing delay at 48 kHz and 12 ms at 44.1 or 96 kHz. Windows and Linux report 22 ms at 48 kHz and about 22.7 ms at 44.1 or 96 kHz. The keyboard, host and output device add their own delays. Allow a few seconds for initialization.
+
+## Lower latency for live playing
+
+This branch offers a shorter queue as a build option. RC7 downloads keep the original delay. The new build uses the same plug-in IDs. Keep one copy of each format in the host's scan path at a time. Quit the host before replacing a bundle, then reopen it and rescan.
+
+| At 48 kHz | Standard | Low latency |
+| --- | ---: | ---: |
+| Apple Silicon AU and VST3 | 544 samples · 11.33 ms | 416 samples · 8.67 ms |
+| Windows and Linux VST3 | 1,056 samples · 22 ms | 544 samples · 11.33 ms |
+
+These numbers cover the plug-in alone. The interface and host buffers add delay. Shortening the queue leaves less time to handle late callbacks. Start with a 256-frame buffer and check for dropouts on your own system. See the [timing tests and limitations](docs/LIVE_LATENCY.md).
+
+After installing the build prerequisites below, choose the command for your platform.
+
+```sh
+ASTER_LOW_LATENCY=1 ./build.sh        # Mac AU
+ASTER_LOW_LATENCY=1 ./vst3/build.sh   # Mac AU and VST3, or Linux VST3
+```
+
+```powershell
+./vst3/build.ps1 -LowLatency
+```
+
+Run the standard build command without the option to restore the usual queue. This setting stays fixed for the lifetime of the plug-in so the host can compensate for the reported delay.
 
 ## How the piano works
 

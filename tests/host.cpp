@@ -1,3 +1,4 @@
+#include "../plugin/latency.hpp"
 #include <AudioToolbox/AudioToolbox.h>
 #include <algorithm>
 #include <array>
@@ -68,7 +69,7 @@ AudioUnit openUnit(AudioComponent component, unsigned rate) {
     double delay = 0;
     UInt32 size = sizeof delay;
     check(AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, 0, 0, &delay, &size), "latency");
-    require(std::abs(delay - (rate == 48000 ? 544. : 576.) / 48000.) < 1e-9, "latency value");
+    require(std::abs(delay - (aster::lead + (rate == 48000 ? 32. : 64.)) / 48000.) < 1e-9, "latency value");
     return unit;
 }
 
@@ -146,7 +147,7 @@ Signal run(AudioComponent component, unsigned rate, bool varying, bool switchMod
 // Compare the native-rate AU to an external interleaved double precision
 // source render. That render already includes the 32-frame force converter.
 void reference(AudioComponent component, const char *file) {
-    constexpr unsigned frames = 51200, lead = 512, strike = 12800, release = 38400;
+    constexpr unsigned frames = 51200, lead = aster::lead, strike = 12800, release = 38400;
     std::vector<std::array<double, 2>> expected(frames);
     std::ifstream ref(file, std::ios::binary);
     require(bool(ref.read(reinterpret_cast<char *>(expected.data()), frames * 2 * sizeof(double))),
